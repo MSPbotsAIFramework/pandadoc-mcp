@@ -1,0 +1,149 @@
+[
+  {
+    "id": "TC1",
+    "ac": "AC1",
+    "text": "Given a valid PandaDoc API key in X-PandaDoc-Api-Key, When pandadoc_list_templates is called with no filters, Then it returns the account's templates (id, name, date_created, date_modified) as a paginated list",
+    "type": "auto",
+    "tests": ["tests/test_tools.py::test_list_templates_returns_account_templates"],
+    "notes": "shape/pagination/error-mapping are asserted against a mocked PandaDoc response; asserting non-empty real content needs a real vendor account (see TC1b)",
+    "result": "pass",
+    "evidence": "uv run pytest tests/test_tools.py::test_list_templates_returns_account_templates -q -> 1 passed. Also exercised live: POST /mcp tools/call pandadoc_list_templates with a placeholder X-PandaDoc-Api-Key against the real https://api.pandadoc.com returned the structured 401 unauthorized envelope (not a crash), confirming the request shape and base URL are correct (self-test build/run log)."
+  },
+  {
+    "id": "TC1b",
+    "ac": "AC1",
+    "text": "Given a real PandaDoc sandbox account with at least one template, When pandadoc_list_templates is called, Then the response contains that template",
+    "type": "manual",
+    "steps": ["Create a PandaDoc sandbox account and one template", "Call pandadoc_list_templates with the sandbox API key", "Inspect the returned templates array"],
+    "expect": "The created template appears in the response with a matching name",
+    "result": "untested",
+    "notes": "needs a real vendor account; not a blocker per references/mcp-track.md section 2.5 (no test account) -- dev leg runs this once a sandbox key is available and records the result, but it does not gate 6b or the INT publish"
+  },
+  {
+    "id": "TC2",
+    "ac": "AC1",
+    "text": "Given a query string that matches no template name, When pandadoc_list_templates is called with that query, Then it returns an empty list, not an error",
+    "type": "auto",
+    "tests": ["tests/test_tools.py::test_list_templates_no_match_returns_empty_list"],
+    "result": "pass",
+    "evidence": "uv run pytest tests/test_tools.py::test_list_templates_no_match_returns_empty_list -q -> 1 passed."
+  },
+  {
+    "id": "TC3",
+    "ac": "AC2",
+    "text": "Given a valid template_id and one recipient, When pandadoc_create_document is called, Then it returns an id and a status of document.uploaded or document.draft",
+    "type": "auto",
+    "tests": ["tests/test_tools.py::test_create_document_returns_id_and_initial_status"],
+    "result": "pass",
+    "evidence": "uv run pytest tests/test_tools.py::test_create_document_returns_id_and_initial_status -q -> 1 passed."
+  },
+  {
+    "id": "TC4",
+    "ac": "AC2",
+    "text": "Given a template_id that does not exist, When pandadoc_create_document is called, Then it returns a structured not_found error, not an unhandled exception",
+    "type": "auto",
+    "tests": ["tests/test_tools.py::test_create_document_unknown_template_returns_not_found"],
+    "result": "pass",
+    "evidence": "uv run pytest tests/test_tools.py::test_create_document_unknown_template_returns_not_found -q -> 1 passed."
+  },
+  {
+    "id": "TC5",
+    "ac": "AC3",
+    "text": "Given a document in document.draft status, When pandadoc_send_document is called, Then it returns status document.sent and a non-empty recipients list including each recipient's shared_link",
+    "type": "auto",
+    "tests": ["tests/test_tools.py::test_send_document_from_draft_returns_sent_with_recipients"],
+    "result": "pass",
+    "evidence": "uv run pytest tests/test_tools.py::test_send_document_from_draft_returns_sent_with_recipients -q -> 1 passed."
+  },
+  {
+    "id": "TC6",
+    "ac": "AC4",
+    "text": "Given a document already in document.sent or document.completed status, When pandadoc_send_document is called on it, Then it returns a structured invalid_argument error reflecting PandaDoc's rejection, not a crash",
+    "type": "auto",
+    "tests": ["tests/test_tools.py::test_send_document_non_draft_returns_invalid_argument"],
+    "result": "pass",
+    "evidence": "uv run pytest tests/test_tools.py::test_send_document_non_draft_returns_invalid_argument -q -> 1 passed. PandaDoc's public docs confirm this is a 409 response (\"You can only send a document in the document.draft status\"), mapped to invalid_argument in src/pandadoc_mcp/tools.py's _CODE_BY_STATUS."
+  },
+  {
+    "id": "TC7",
+    "ac": "AC5",
+    "text": "Given an existing document id, When pandadoc_get_document_status is called, Then it returns id, name, status and the date fields only -- no recipients array and no pricing data",
+    "type": "auto",
+    "tests": ["tests/test_tools.py::test_get_document_status_excludes_details_payload"],
+    "result": "pass",
+    "evidence": "uv run pytest tests/test_tools.py::test_get_document_status_excludes_details_payload -q -> 1 passed (asserts the returned key set is exactly {id,name,status,date_sent,date_completed,expiration_date})."
+  },
+  {
+    "id": "TC8",
+    "ac": "AC6",
+    "text": "Given a document with one recipient who has completed signing, When pandadoc_get_document_details is called, Then that recipient's entry shows has_completed true with a signature_date",
+    "type": "auto",
+    "tests": ["tests/test_tools.py::test_get_document_details_shows_completed_recipient"],
+    "result": "pass",
+    "evidence": "uv run pytest tests/test_tools.py::test_get_document_details_shows_completed_recipient -q -> 1 passed."
+  },
+  {
+    "id": "TC9",
+    "ac": "AC6",
+    "text": "Given a document with a pricing table, When pandadoc_get_document_details is called, Then grand_total is a non-null object with amount and currency",
+    "type": "auto",
+    "tests": ["tests/test_tools.py::test_get_document_details_returns_grand_total"],
+    "result": "pass",
+    "evidence": "uv run pytest tests/test_tools.py::test_get_document_details_returns_grand_total -q -> 1 passed. grand_total's top-level (not nested under pricing) placement was confirmed against https://developers.pandadoc.com/reference/document-details before writing the tool."
+  },
+  {
+    "id": "TC10",
+    "ac": "AC6",
+    "text": "Given a document id that does not exist, When pandadoc_get_document_details is called, Then it returns a structured not_found error",
+    "type": "auto",
+    "tests": ["tests/test_tools.py::test_get_document_details_unknown_id_returns_not_found"],
+    "result": "pass",
+    "evidence": "uv run pytest tests/test_tools.py::test_get_document_details_unknown_id_returns_not_found -q -> 1 passed."
+  },
+  {
+    "id": "TC11",
+    "ac": "AC7",
+    "text": "Given documents in multiple statuses exist, When pandadoc_list_documents is called with status=document.completed, Then only completed documents are returned",
+    "type": "auto",
+    "tests": ["tests/test_tools.py::test_list_documents_filters_by_status"],
+    "result": "pass",
+    "evidence": "uv run pytest tests/test_tools.py::test_list_documents_filters_by_status -q -> 1 passed (also asserts the status filter is forwarded to GET /documents as the status query param)."
+  },
+  {
+    "id": "TC12",
+    "ac": "AC7",
+    "text": "Given limit=500 is passed, When pandadoc_list_documents is called, Then the effective page size is capped at 100, not rejected",
+    "type": "auto",
+    "tests": ["tests/test_tools.py::test_list_documents_limit_is_capped_at_100"],
+    "result": "pass",
+    "evidence": "uv run pytest tests/test_tools.py::test_list_documents_limit_is_capped_at_100 -q -> 1 passed (asserts the outbound count query param is 100, not 500)."
+  },
+  {
+    "id": "TC13",
+    "ac": "AC8",
+    "text": "Given a tool call with no X-PandaDoc-Api-Key header, When any tool is called, Then the response is 401 and the body names X-PandaDoc-Api-Key as the required header",
+    "type": "auto",
+    "tests": ["tests/test_middleware.py::test_missing_credential_header_returns_401_with_required_header_name"],
+    "result": "pass",
+    "evidence": "uv run pytest tests/test_middleware.py::test_missing_credential_header_returns_401_with_required_header_name -q -> 1 passed. Also confirmed live: POST /mcp with no X-PandaDoc-Api-Key header against the running server returned HTTP 401 {\"error\":\"missing_credentials\",...,\"required_headers\":[\"X-PandaDoc-Api-Key\"]} (self-test smoke run)."
+  },
+  {
+    "id": "TC14",
+    "ac": "AC9",
+    "text": "Given an invalid or revoked API key, When any tool is called, Then PandaDoc's 401/403 is surfaced as a structured unauthorized error envelope, not an unhandled exception",
+    "type": "auto",
+    "tests": ["tests/test_tools.py::test_invalid_api_key_returns_structured_unauthorized_error"],
+    "result": "pass",
+    "evidence": "uv run pytest tests/test_tools.py::test_invalid_api_key_returns_structured_unauthorized_error -q -> 1 passed. Also confirmed live against the real PandaDoc API: tools/call pandadoc_list_templates with a placeholder (invalid) API key returned {\"error\":{\"code\":\"unauthorized\",\"message\":\"PandaDoc API error 401: Invalid key.\",\"retryable\":false}} -- no crash, no 500 (self-test smoke run)."
+  },
+  {
+    "id": "TC14b",
+    "ac": "AC9",
+    "text": "Given two concurrent tool calls using two different callers' API keys, When both are in flight at once, Then each caller's response reflects only its own account's data and neither call's credential leaks into the other's request context",
+    "type": "manual",
+    "steps": ["Obtain two PandaDoc sandbox accounts with different API keys and distinct templates", "Fire pandadoc_list_templates concurrently with both keys against the running service", "Compare each response against its own account's expected template list"],
+    "expect": "Each response contains only its own account's templates; no cross-contamination",
+    "result": "untested",
+    "notes": "needs two real vendor accounts; not a blocker per references/mcp-track.md section 2.5 -- the request-level isolation mechanism itself (contextvars set/reset) is covered by tests/test_middleware.py (test_two_requests_with_different_keys_never_cross), which passed; this case is the end-to-end confirmation with real accounts"
+  }
+]
