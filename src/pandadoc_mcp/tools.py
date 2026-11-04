@@ -55,21 +55,21 @@ def _cap_limit(limit: int) -> int:
 
 
 def register(mcp: FastMCP, client_factory: Callable[[], PandaDocClient]) -> None:
-    @mcp.tool(annotations={"readOnlyHint": True, "idempotentHint": True})
+    @mcp.tool(
+        description=(
+            "List PandaDoc templates for the connected account.\n"
+            "Optionally filter by a name search term or folder."
+        ),
+        annotations={"readOnlyHint": True, "idempotentHint": True},
+    )
     async def pandadoc_list_templates(
         query: str | None = None,
         folder_uuid: str | None = None,
         limit: int = DEFAULT_LIMIT,
         page: int = 1,
     ) -> str:
-        """List PandaDoc templates visible to the connected account.
-
-        Args:
-            query: Optional template name search term.
-            folder_uuid: Optional folder id to filter by.
-            limit: Max templates to return (default 25, hard cap 100).
-            page: Page number, 1-based (default 1).
-        """
+        """query: template name search term. folder_uuid: folder to filter by.
+        limit: max results (default 25, hard cap 100). page: 1-based page number."""
         limit = _cap_limit(limit)
         client = client_factory()
         try:
@@ -94,7 +94,13 @@ def register(mcp: FastMCP, client_factory: Callable[[], PandaDocClient]) -> None
         # noted in docs/tickets/PRD-21287.md "Risks & dependencies".
         return _dump({"templates": templates, "has_more": len(results) == limit})
 
-    @mcp.tool(annotations={"destructiveHint": False, "idempotentHint": False})
+    @mcp.tool(
+        description=(
+            "Create a document from a PandaDoc template.\n"
+            "Fills in recipients and merge-field/token values."
+        ),
+        annotations={"destructiveHint": False, "idempotentHint": False},
+    )
     async def pandadoc_create_document(
         template_id: str,
         recipients: list[dict],
@@ -104,17 +110,9 @@ def register(mcp: FastMCP, client_factory: Callable[[], PandaDocClient]) -> None
         metadata: dict | None = None,
         tags: list[str] | None = None,
     ) -> str:
-        """Create a new document (proposal/contract) from a PandaDoc template.
-
-        Args:
-            template_id: The PandaDoc template id to build the document from.
-            recipients: List of {email, first_name?, last_name?, role?}.
-            name: Optional document name; PandaDoc derives one when omitted.
-            tokens: Optional list of {name, value} template token substitutions.
-            fields: Optional list of {field_id, value} merge-field values.
-            metadata: Optional free-form metadata attached to the document.
-            tags: Optional list of tag strings.
-        """
+        """template_id: template to build from. recipients: list of
+        {email, first_name?, last_name?, role?}. tokens: list of {name, value}.
+        fields: list of {field_id, value}. tags: list of strings."""
         body: dict = {"template_uuid": template_id, "recipients": recipients}
         if name:
             body["name"] = name
@@ -142,24 +140,21 @@ def register(mcp: FastMCP, client_factory: Callable[[], PandaDocClient]) -> None
         # before calling pandadoc_send_document (AC2/AC3).
         return _dump({"id": data.get("id"), "status": data.get("status"), "name": data.get("name")})
 
-    @mcp.tool(annotations={"destructiveHint": False, "idempotentHint": False})
+    @mcp.tool(
+        description=(
+            "Send a draft document to its recipients for review or signature.\n"
+            "A non-draft document returns a structured error instead of failing."
+        ),
+        annotations={"destructiveHint": False, "idempotentHint": False},
+    )
     async def pandadoc_send_document(
         document_id: str,
         message: str | None = None,
         subject: str | None = None,
         silent: bool = False,
     ) -> str:
-        """Send a drafted document to its recipients for review or signature.
-
-        Only documents in document.draft status can be sent; sending any
-        other status returns a structured error instead of a crash (AC4).
-
-        Args:
-            document_id: The id of a document currently in draft status.
-            message: Optional message included in the recipient notification email.
-            subject: Optional subject line for the notification email.
-            silent: If true, sends without notifying recipients (default false).
-        """
+        """message/subject: optional notification email text. silent: skip
+        notifying recipients (default false)."""
         body: dict = {"silent": silent}
         if message:
             body["message"] = message
@@ -181,21 +176,19 @@ def register(mcp: FastMCP, client_factory: Callable[[], PandaDocClient]) -> None
         ]
         return _dump({"id": data.get("id"), "status": data.get("status"), "recipients": recipients})
 
-    @mcp.tool(annotations={"readOnlyHint": True})
+    @mcp.tool(
+        description="List existing documents, optionally filtered by status or a search term.",
+        annotations={"readOnlyHint": True},
+    )
     async def pandadoc_list_documents(
         status: str | None = None,
         query: str | None = None,
         limit: int = DEFAULT_LIMIT,
         page: int = 1,
     ) -> str:
-        """List existing documents, optionally filtered by status or a search term.
-
-        Args:
-            status: Optional PandaDoc document.* status value to filter by.
-            query: Optional free-text search over document name/reference number.
-            limit: Max documents to return (default 25, hard cap 100).
-            page: Page number, 1-based (default 1).
-        """
+        """status: a PandaDoc document.* status value. query: free-text search
+        over name/reference number. limit: max results (default 25, hard cap
+        100). page: 1-based page number."""
         limit = _cap_limit(limit)
         client = client_factory()
         try:
@@ -218,16 +211,15 @@ def register(mcp: FastMCP, client_factory: Callable[[], PandaDocClient]) -> None
         ]
         return _dump({"documents": documents, "has_more": len(results) == limit})
 
-    @mcp.tool(annotations={"readOnlyHint": True, "idempotentHint": True})
+    @mcp.tool(
+        description=(
+            "Get a document's current status - the cheap poll.\n"
+            "No recipients or pricing; use pandadoc_get_document_details for those."
+        ),
+        annotations={"readOnlyHint": True, "idempotentHint": True},
+    )
     async def pandadoc_get_document_status(document_id: str) -> str:
-        """Get a document's current status — the cheap polling check.
-
-        Returns only id/name/status and a few date fields, without recipients
-        or pricing (use pandadoc_get_document_details for that).
-
-        Args:
-            document_id: The document id to check.
-        """
+        """document_id: the document to check."""
         client = client_factory()
         try:
             data = await client.get(f"/documents/{document_id}")
@@ -244,16 +236,15 @@ def register(mcp: FastMCP, client_factory: Callable[[], PandaDocClient]) -> None
             }
         )
 
-    @mcp.tool(annotations={"readOnlyHint": True, "idempotentHint": True})
+    @mcp.tool(
+        description=(
+            "Get per-recipient progress and the pricing grand total for a document.\n"
+            "The detailed read for tracking where a proposal or contract stands."
+        ),
+        annotations={"readOnlyHint": True, "idempotentHint": True},
+    )
     async def pandadoc_get_document_details(document_id: str) -> str:
-        """Get per-recipient progress and the pricing total for one document.
-
-        Use this to answer "where is this proposal/contract right now" in
-        detail; use pandadoc_get_document_status for a cheap status-only poll.
-
-        Args:
-            document_id: The document id to inspect.
-        """
+        """document_id: the document to inspect."""
         client = client_factory()
         try:
             data = await client.get(f"/documents/{document_id}/details")
