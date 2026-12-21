@@ -99,7 +99,7 @@ def register(mcp: FastMCP, client_factory: Callable[[], PandaDocClient]) -> None
             "Create a document from a PandaDoc template.\n"
             "Fills in recipients and merge-field/token values."
         ),
-        annotations={"destructiveHint": False, "idempotentHint": False},
+        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
     )
     async def pandadoc_create_document(
         template_id: str,
@@ -145,7 +145,7 @@ def register(mcp: FastMCP, client_factory: Callable[[], PandaDocClient]) -> None
             "Send a draft document to its recipients for review or signature.\n"
             "A non-draft document returns a structured error instead of failing."
         ),
-        annotations={"destructiveHint": False, "idempotentHint": False},
+        annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
     )
     async def pandadoc_send_document(
         document_id: str,
@@ -271,3 +271,19 @@ def register(mcp: FastMCP, client_factory: Callable[[], PandaDocClient]) -> None
                 "grand_total": data.get("grand_total"),
             }
         )
+
+    @mcp.tool(annotations={"readOnlyHint":True,"idempotentHint":True,"destructiveHint":False},
+        meta={"category":"templates","tags":["pandadoc","templates"],"requiresExplicitGrant":False})
+    async def pandadoc_get_template_details(template_id: str) -> str:
+        """Get template name and timestamps without document data or tokens."""
+        import re
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", template_id):
+            return _error(PandaDocError(400, "Invalid ID"))
+        try:
+            body = await client_factory().get(f"/templates/{template_id}/details")
+        except PandaDocError as exc:
+            return _error(PandaDocError(exc.status_code, "Metadata lookup failed"))
+        if not isinstance(body,dict) or body.get("id") != template_id:
+            return _error(PandaDocError(502,"Mismatched resource"))
+        fields = ["id","name","date_created","date_modified"]
+        return _dump({k:body[k] for k in fields if type(body.get(k)) is str})

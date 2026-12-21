@@ -63,6 +63,7 @@ async def test_tools_list_snapshot(harness):
         "pandadoc_create_document",
         "pandadoc_get_document_details",
         "pandadoc_get_document_status",
+        "pandadoc_get_template_details",
         "pandadoc_list_documents",
         "pandadoc_list_templates",
         "pandadoc_send_document",
@@ -337,3 +338,14 @@ async def test_invalid_api_key_returns_structured_unauthorized_error(harness):
             "retryable": False,
         }
     }
+
+async def test_reference_metadata():
+    tool = "pandadoc_get_template_details"
+    for returned in ["abc","other"]:
+        client = FakeClient(response={"id":returned,"name":"Fixture","tokens":["hidden"]})
+        app = FastMCP("test")
+        tools.register(app, lambda: client)
+        assert (await _call(app, tool, {"template_id":".."}))["error"]["code"] == "invalid_argument"
+        result = await _call(app, tool, {"template_id":"abc"})
+        assert "error" in result if returned=="other" else result=={"id":"abc","name":"Fixture"}
+        assert client.calls == [("GET","/templates/abc/details",None)]
