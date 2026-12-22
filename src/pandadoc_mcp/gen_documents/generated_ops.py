@@ -3,7 +3,7 @@ SPEC_VERSION = '9.4.0'
 OPS = [{'name': 'pandadoc_search_documents',
   'method': 'GET',
   'path': '/public/v1/documents',
-  'cls': 'read',
+  'cls': 'restricted_read',
   'summary': 'List Documents. This endpoint will let you list and search for the documents. ### '
              '[Here](https://developers.pandadoc.com/docs/list-search-documents-api) you can find how to filter, search and order '
              'documents.',
@@ -390,7 +390,7 @@ OPS = [{'name': 'pandadoc_search_documents',
  {'name': 'pandadoc_details_document',
   'method': 'GET',
   'path': '/public/v1/documents/{document_id}/details',
-  'cls': 'read',
+  'cls': 'restricted_read',
   'summary': 'Get Document Details. Return detailed data about a document. Use Document Status for getting just a basic info and status. '
              'Get details about a document by its `id`. Details include: - Basic document information (name, document state, owner, '
              'sender, grand total, etc.) - Recipients (completion status, signing order, etc.) - Fields with values (incl. Collect Files '
