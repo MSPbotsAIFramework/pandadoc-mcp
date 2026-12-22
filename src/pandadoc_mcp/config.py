@@ -18,6 +18,8 @@ class Settings(BaseSettings):
     mcp_http_host: str = "0.0.0.0"
     mcp_http_port: int = 8080
     base_url: str = "https://api.pandadoc.com/public/v1"
+    # Origin for the spec-generated tools, whose paths already carry /public/v1, /public/v2 or /public/beta.
+    api_origin: str = "https://api.pandadoc.com"
 
 
 def get_settings() -> Settings:

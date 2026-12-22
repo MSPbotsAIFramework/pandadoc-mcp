@@ -115,3 +115,69 @@ class PandaDocClient:
 def dumps(payload: dict) -> str:
     """Compact, non-ASCII-escaped JSON — token economy per SOP §2.5."""
     return json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+
+
+class GeneratedClient:
+    """Adapter for the spec-generated tools (gen_*/generated.py).
+
+    Paths come from the OpenAPI spec and include /public/v1|v2|beta, so the request goes to the API origin.
+    Returns only the response body. Reads are retried on 429/5xx like PandaDocClient; writes are never replayed
+    after a 5xx or a network error (the change may already be applied) and are retried only on 429.
+    The API key comes from the request-scoped ContextVar only.
+    """
+
+    def __init__(self, settings: Settings):
+        self._origin = settings.api_origin.rstrip("/")
+        self._timeout = httpx.Timeout(
+            connect=CONNECT_TIMEOUT, read=READ_TIMEOUT, write=READ_TIMEOUT, pool=READ_TIMEOUT
+        )
+
+    async def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict | None = None,
+        json_body=None,
+        headers: dict[str, str] | None = None,
+        **_unused,
+    ):
+        if _unused or not path.startswith("/"):
+            raise PandaDocError(400, "Unsupported request shape")
+        api_key = get_api_key()
+        if not api_key:
+            raise PandaDocError(401, "No PandaDoc API key in the current request context.")
+        hdrs = {**(headers or {}), "Authorization": f"API-Key {api_key}"}
+        if json_body is not None:
+            hdrs["Content-Type"] = "application/json"
+        retryable = RETRYABLE_STATUS if method.upper() == "GET" else {429}
+        async with httpx.AsyncClient(timeout=self._timeout) as client:
+            for attempt in range(MAX_ATTEMPTS):
+                try:
+                    resp = await client.request(
+                        method, f"{self._origin}{path}", headers=hdrs, params=params or None, json=json_body
+                    )
+                except httpx.TimeoutException as exc:
+                    if method.upper() == "GET" and attempt < MAX_ATTEMPTS - 1:
+                        await asyncio.sleep(2**attempt)
+                        continue
+                    raise PandaDocError(0, f"Timed out calling PandaDoc: {exc}") from exc
+                except httpx.HTTPError as exc:
+                    raise PandaDocError(0, f"Network error calling PandaDoc: {exc}") from exc
+                if resp.status_code in retryable and attempt < MAX_ATTEMPTS - 1:
+                    retry_after = resp.headers.get("Retry-After")
+                    try:
+                        delay = float(retry_after) if retry_after else float(2**attempt)
+                    except ValueError:
+                        delay = float(2**attempt)
+                    await asyncio.sleep(delay)
+                    continue
+                if resp.status_code >= 400:
+                    raise PandaDocError(resp.status_code, PandaDocClient._error_message(resp))
+                if resp.status_code == 204 or not resp.content:
+                    return None
+                try:
+                    return resp.json()
+                except ValueError:
+                    return {"text": resp.text[:2000]}
+        raise PandaDocError(0, "PandaDoc call failed")  # pragma: no cover
