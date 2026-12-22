@@ -16,6 +16,7 @@ from .middleware import CredentialMiddleware
 
 _GENERATED_MODULES = (
     "gen_catalog_and_quotes",
+    "gen_document_components",
 )
 
 INSTRUCTIONS = (
