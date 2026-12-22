@@ -20,6 +20,7 @@ _GENERATED_MODULES = (
     "gen_documents",
     "gen_platform_development",
     "gen_signing_services",
+    "gen_templates_and_content",
 )
 
 INSTRUCTIONS = (
