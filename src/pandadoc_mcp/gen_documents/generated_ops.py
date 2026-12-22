@@ -626,7 +626,7 @@ OPS = [{'name': 'pandadoc_search_documents',
  {'name': 'pandadoc_details_docx_export_task',
   'method': 'GET',
   'path': '/public/beta/documents/{document_id}/docx-export-tasks/{task_id}',
-  'cls': 'read',
+  'cls': 'restricted_read',
   'summary': '[Beta] Get DOCX Export Task. > 📘 This endpoint returns the current state of a DOCX export task for a document. > The '
              'endpoint supports downloading only multiple files if the document contains several sections. Downloading as a single file in '
              'this case is not possible.',
