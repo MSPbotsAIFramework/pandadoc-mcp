@@ -123,8 +123,6 @@ def _args(op):
     a = {p["py"]: _val(p) for p in op["params"]}
     if op["body"]:
         a["body"] = _body(op)
-    if op["cls"] in ("write", "high_risk"):
-        a["confirm"] = True
     return a
 
 
@@ -231,10 +229,6 @@ async def test_gating_and_meta(name):
         route = mock.route().mock(return_value=httpx.Response(200, json={}))
         assert "unauthorized" in _text(await app.call_tool(name, _args(op)))
         app2 = _app(grant=lambda n: n == name)
-        if op["cls"] in ("write", "high_risk"):
-            a = _args(op)
-            a["confirm"] = False
-            assert "invalid_argument" in _text(await app2.call_tool(name, a))
         # grant for a different tool must not unlock this one
         app3 = _app(grant=lambda n: n != name)
         assert "unauthorized" in _text(await app3.call_tool(name, _args(op)))
@@ -252,7 +246,10 @@ async def test_error_envelope(name):
                 return_value=httpx.Response(status, json={"message": "boom"}))
             data = json.loads(_text(await app.call_tool(name, _args(op))))
         assert data["error"]["code"] == code and data["error"]["http_status"] == status
-        assert data["error"]["retryable"] is (status != 404 and (op["method"] == "GET" or False) and op["cls"] not in ("write", "high_risk"))
+        if op["cls"] in ("write", "high_risk"):
+            assert data["error"]["retryable"] is (status == 429)
+        else:
+            assert data["error"]["retryable"] is (status != 404)
 
 
 @pytest.mark.asyncio
@@ -316,3 +313,112 @@ async def test_default_registration_hides_gated_tools():
     G.register(app, FACTORY)  # no grant gate -> nothing generated is visible (reads included)
     names = set(await _names(app))
     assert names == set()
+
+
+from pandadoc_mcp.gen_signing_services import generated_notes as N  # noqa: E402
+
+SECRET = "pandadoc_details_notarization_request"
+PLAIN = "Returns a password / secret in plain text."
+
+
+@pytest.mark.asyncio
+async def test_classes_and_annotations():
+    cls = {n: o["cls"] for n, o in BY.items()}
+    assert cls[SECRET] == "restricted_read"
+    assert cls["pandadoc_create_notarization_request"] == "high_risk"
+    assert cls["pandadoc_delete_notarization_request"] == "high_risk"
+    assert not G.EXCLUDED and not G.NEVER_SERVED
+    app = _app()
+    d = await _get_tool(app, "pandadoc_delete_notarization_request")
+    assert _ann_get(d, "readOnlyHint") is False and _ann_get(d, "destructiveHint") is True
+    assert _ann_get(await _get_tool(app, SECRET), "readOnlyHint") is True
+
+
+@pytest.mark.asyncio
+async def test_secret_tool_wording_and_untested_marker():
+    app = _app()
+    assert (await _get_tool(app, SECRET)).description.startswith(PLAIN)
+    for n in BY:
+        t = await _get_tool(app, n)
+        assert "[not yet tested with a live account]" in t.description, n
+        if n != SECRET:
+            assert not t.description.startswith(PLAIN)
+    for n in ("pandadoc_create_notarization_request", "pandadoc_delete_notarization_request"):
+        assert "confirm" not in (await _get_tool(app, n)).parameters.get("properties", {})
+    assert "cannot be restored" in (await _get_tool(app, "pandadoc_delete_notarization_request")).description
+
+
+@pytest.mark.asyncio
+async def test_header_gate_hides_and_matches_unknown():
+    """Without x-mspbots-explicit-tools: 1 the tools are neither listed nor callable, same error as an unknown tool."""
+    from mcp import types
+    from pandadoc_mcp.gen_signing_services import explicit
+    app = FastMCP("gate")
+    G.register(app, FACTORY, check_grant=lambda n: True)
+    explicit.install(app, [o["name"] for o in OPS])
+    server = app._mcp_server
+    listed = await server.request_handlers[types.ListToolsRequest](types.ListToolsRequest(method="tools/list"))
+    assert not {t.name for t in listed.root.tools} & set(BY)
+
+    async def call(name):
+        req = types.CallToolRequest(method="tools/call", params=types.CallToolRequestParams(name=name, arguments={}))
+        r = await server.request_handlers[types.CallToolRequest](req)
+        return r.root.isError, r.root.content[0].text.replace(name, "X")
+
+    assert await call(SECRET) == await call("pandadoc_nonexistent")
+    assert (await call(SECRET))[0] is True
+
+
+@pytest.mark.asyncio
+async def test_paging_hint_on_truncated_list():
+    app = _app()
+    big = {"results": [{"id": str(i)} for i in range(80)]}
+    with respx.mock() as mock:
+        mock.route(method="GET", path="/public/v2/notary/notarization-requests").mock(return_value=httpx.Response(200, json=big))
+        out = _text(await app.call_tool("pandadoc_list_notarization_requests", {}))
+    assert "30 more items omitted" in out and "limit=50" in out and "offset" in out
+
+
+@pytest.mark.asyncio
+async def test_write_outcome_unknown_and_sent_once():
+    app = _app()
+    op = BY["pandadoc_create_notarization_request"]
+    for resp in (httpx.Response(500, json={"detail": "x"}), httpx.Response(302, headers={"location": "http://e/"}), httpx.Response(200, content=b"<html>")):
+        with respx.mock() as mock:
+            route = mock.route(method="POST", path=op["path"]).mock(return_value=resp)
+            data = json.loads(_text(await app.call_tool(op["name"], _args(op))))
+        assert route.call_count == 1
+        assert "may already have been carried out" in data["error"]["message"] and data["error"]["retryable"] is False
+    with respx.mock() as mock:
+        mock.route(method="POST", path=op["path"]).mock(return_value=httpx.Response(429, json={}))
+        data = json.loads(_text(await app.call_tool(op["name"], _args(op))))
+    assert data["error"]["retryable"] is True and "Nothing was changed" in data["error"]["message"]
+
+
+@pytest.mark.asyncio
+async def test_secret_link_returned_only_by_secret_tool_and_not_in_errors():
+    """The download link is the one place the plaintext appears; error text never echoes the response body."""
+    app = _app()
+    link = "https://dl.example/signed.pdf?sig=abc"
+    body = {"id": "r1", "signed_documents": [{"name": "a.pdf", "link": link}]}
+    op = BY[SECRET]
+    with respx.mock() as mock:
+        mock.route(method="GET", path=_expected_path(op)).mock(return_value=httpx.Response(200, json=body))
+        assert link in _text(await app.call_tool(SECRET, _args(op)))
+    with respx.mock() as mock:
+        mock.route(method="GET", path=_expected_path(op)).mock(return_value=httpx.Response(500, text="boom " + link))
+        assert link not in _text(await app.call_tool(SECRET, _args(op)))
+
+
+@pytest.mark.asyncio
+async def test_links_stripped_from_ordinary_tools_and_wording_once():
+    assert G.DROP_PATTERN.search("link") and G.DROP_PATTERN.search("download_url") and not G.DROP_PATTERN.search("document_id")
+    assert G.SECRET_TOOLS == {SECRET}
+    assert (await _get_tool(_app(), SECRET)).description.count(PLAIN) == 1
+    app = _app()
+    op = BY["pandadoc_list_notarization_requests"]
+    body = {"results": [{"id": "r1", "link": "https://dl.example/x", "url": "https://dl.example/y"}]}
+    with respx.mock() as mock:
+        mock.route(method="GET", path=_expected_path(op)).mock(return_value=httpx.Response(200, json=body))
+        out = _text(await app.call_tool(op["name"], _args(op)))
+    assert "dl.example" not in out and "r1" in out

@@ -100,7 +100,8 @@ def _no_sleep(monkeypatch):
 FACTORY = (lambda: GeneratedClient(Settings()))
 EXTRA = []  # auth/token calls a vendor client makes before each request
 EXPECT = (lambda p: p)
-BY = {o["name"]: o for o in OPS}
+BY = {o["name"]: o for o in OPS if o["name"] not in G.EXCLUDED}
+CHANGING = ("write", "high_risk")
 
 
 def _val(p):
@@ -123,8 +124,6 @@ def _args(op):
     a = {p["py"]: _val(p) for p in op["params"]}
     if op["body"]:
         a["body"] = _body(op)
-    if op["cls"] in ("write", "high_risk"):
-        a["confirm"] = True
     return a
 
 
@@ -220,6 +219,7 @@ async def test_gating_and_meta(name):
     op = BY[name]
     app = _app(grant=None)
     tool = await _get_tool(app, name)
+    assert "[not yet tested with a live account]" in tool.description
     gated = True
     assert tool.meta["requiresExplicitGrant"] is gated
     assert _ann_get(tool, "readOnlyHint") is (op["cls"] in ("read", "restricted_read"))
@@ -231,10 +231,7 @@ async def test_gating_and_meta(name):
         route = mock.route().mock(return_value=httpx.Response(200, json={}))
         assert "unauthorized" in _text(await app.call_tool(name, _args(op)))
         app2 = _app(grant=lambda n: n == name)
-        if op["cls"] in ("write", "high_risk"):
-            a = _args(op)
-            a["confirm"] = False
-            assert "invalid_argument" in _text(await app2.call_tool(name, a))
+        assert "confirm" not in tool.parameters["properties"]
         # grant for a different tool must not unlock this one
         app3 = _app(grant=lambda n: n != name)
         assert "unauthorized" in _text(await app3.call_tool(name, _args(op)))
@@ -252,7 +249,14 @@ async def test_error_envelope(name):
                 return_value=httpx.Response(status, json={"message": "boom"}))
             data = json.loads(_text(await app.call_tool(name, _args(op))))
         assert data["error"]["code"] == code and data["error"]["http_status"] == status
-        assert data["error"]["retryable"] is (status != 404 and (op["method"] == "GET" or False) and op["cls"] not in ("write", "high_risk"))
+        if op["cls"] in CHANGING:
+            assert data["error"]["retryable"] is (status == 429)  # a change is retryable only when it was not carried out
+            if status == 500:
+                assert "may already have been carried out" in data["error"]["message"]
+            if status == 429:
+                assert "Nothing was changed" in data["error"]["message"]
+        else:
+            assert data["error"]["retryable"] is (status != 404)
 
 
 @pytest.mark.asyncio
@@ -281,8 +285,9 @@ async def test_network_error_returns_envelope(monkeypatch, exc_cls):
 async def test_registry_complete_and_unique():
     app = _app()
     names = await _names(app)
-    assert len(OPS) == len(BY)
+    assert len(OPS) == len(BY) + len(G.EXCLUDED)
     assert set(BY) <= set(names)
+    assert not set(G.EXCLUDED) & set(names)
 
 
 def test_slim_caps():
@@ -316,3 +321,155 @@ async def test_default_registration_hides_gated_tools():
     G.register(app, FACTORY)  # no grant gate -> nothing generated is visible (reads included)
     names = set(await _names(app))
     assert names == set()
+
+
+def test_every_operation_is_classified_and_served_or_excluded():
+    assert {o["cls"] for o in OPS} <= {"read", "restricted_read", "write", "high_risk"}
+    for o in OPS:
+        if o["method"] != "GET":
+            assert o["cls"] in CHANGING, o["name"]  # no change is ever served as a read
+        if o["method"] == "DELETE":
+            assert o["cls"] == "high_risk", o["name"]
+    assert set(G.EXCLUDED) <= {o["name"] for o in OPS} and all(G.EXCLUDED.values())
+    assert not G.NEVER_SERVED
+
+
+@pytest.mark.asyncio
+async def test_descriptions_state_effects_and_untested():
+    app = _app()
+    for name, op in BY.items():
+        d = (await _get_tool(app, name)).description
+        assert "[not yet tested with a live account]" in d, name
+        if op["cls"] in CHANGING:
+            assert G.EFFECTS.get(name) and G.EFFECTS[name] in d, name
+            if op["method"] == "DELETE":
+                assert "recover" in d or "again" in d or "kept" in d, name
+    assert "Not recoverable" in (await _get_tool(app, "pandadoc_delete_document_section")).description
+
+
+@pytest.mark.asyncio
+async def test_no_secret_tool_and_no_secret_leaks():
+    """No tool here returns a secret in plain text; links and credentials are stripped from every answer."""
+    for o in OPS:
+        assert not o["summary"].startswith("Returns a password / secret in plain text"), o["name"]
+    app = _app()
+    leaky = {"id": "r1", "shared_link": "https://app.pandadoc.com/s/SECRET1", "download_url": "https://x/f?sig=SECRET2",
+             "access_token": "SECRET3", "recipients": [{"email": "a@b.c", "shared_link": "SECRET4", "signing_link": "SECRET5"}],
+             "Api_Key": "SECRET6", "ok": "kept"}
+    for name in ("pandadoc_get_document_settings", "pandadoc_create_document_recipient", "pandadoc_details_document_attachment"):
+        op = BY[name]
+        with respx.mock(assert_all_called=False) as mock:
+            mock.route().mock(return_value=httpx.Response(200, json=leaky))
+            out = _text(await app.call_tool(name, _args(op)))
+        assert "SECRET" not in out and "kept" in out, name
+
+
+@pytest.mark.asyncio
+async def test_secret_field_cannot_be_reached_through_params():
+    """No parameter of any tool filters, sorts or selects by a withheld field."""
+    for op in BY.values():
+        for p in op["params"]:
+            assert not G.DROP_PATTERN.search(p["wire"]), (op["name"], p["wire"])
+            if p["loc"] == "query":
+                assert p["wire"] not in G.DROP_FIELDS
+
+
+@pytest.mark.asyncio
+async def test_excluded_download_is_not_listed_or_callable():
+    app = _app()
+    assert "pandadoc_download_document_attachment" not in await _names(app)
+    with pytest.raises(Exception):
+        await app.call_tool("pandadoc_download_document_attachment", {"document_id": "d", "attachment_id": "a"})
+    assert "pandadoc_download_document_attachment" in G.EXCLUDED
+
+
+@pytest.mark.asyncio
+async def test_pagination_hint_on_truncated_list():
+    app = _app()
+    op = BY["pandadoc_list_document_audit_trail"]
+    rows = {"results": [{"id": i, "action": "view"} for i in range(120)]}
+    with respx.mock() as mock:
+        mock.route(method="GET", path=_expected_path(op)).mock(return_value=httpx.Response(200, json=rows))
+        out = _text(await app.call_tool(op["name"], _args(op)))
+    assert "limit=50 or less and use offset" in out
+    # a list without a paging parameter says so
+    op = BY["pandadoc_list_document_sections"]
+    with respx.mock() as mock:
+        mock.route(method="GET", path=_expected_path(op)).mock(return_value=httpx.Response(200, json=rows))
+        out = _text(await app.call_tool(op["name"], _args(op)))
+    assert "no paging parameter" in out
+
+
+@pytest.mark.asyncio
+async def test_write_is_sent_once_with_unknown_outcome_wording():
+    name = "pandadoc_create_manual_reminder"
+    op = BY[name]
+    app = _app()
+    for status in (500, 503):
+        with respx.mock() as mock:
+            route = mock.route(method="POST", path=_expected_path(op)).mock(return_value=httpx.Response(status, json={"message": "x"}))
+            data = json.loads(_text(await app.call_tool(name, _args(op))))
+            assert route.call_count == 1  # never replayed
+        assert data["error"]["retryable"] is False and "may already have been carried out" in data["error"]["message"]
+    # a redirect is not followed and reads as unknown
+    with respx.mock() as mock:
+        route = mock.route(method="POST", path=_expected_path(op)).mock(
+            return_value=httpx.Response(302, headers={"location": "https://evil.example/x"}))
+        data = json.loads(_text(await app.call_tool(name, _args(op))))
+        assert route.call_count == 1
+    assert data["error"]["retryable"] is False and "may already have been carried out" in data["error"]["message"]
+
+
+def test_annotations_by_class():
+    for name, op in BY.items():
+        a = G._ann(op)
+        assert a.readOnlyHint is (op["cls"] not in CHANGING), name
+        if op["cls"] in CHANGING:
+            assert a.destructiveHint is (op["method"] == "DELETE" or op["cls"] == "high_risk" or name in G.OVERWRITES or op["method"] in ("PUT", "PATCH")) or name in G.ADDITIVE
+        else:
+            assert a.destructiveHint is False
+
+
+# End-to-end grant gate: the real server, with and without the explicit header.
+_NAMES = sorted(BY)
+
+
+def _rpc(monkeypatch, headers_extra):
+    from starlette.testclient import TestClient
+    from pandadoc_mcp import explicit
+    from pandadoc_mcp.server import build_app
+
+    async def send(client, request, **kw):
+        return httpx.Response(200, json={"results": []}, request=request)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    client = TestClient(build_app(Settings(), check_grant=explicit.opened))
+
+    def call(method, params=None):
+        r = client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}},
+                        headers={"Accept": "application/json, text/event-stream", "X-PandaDoc-Api-Key": "k", **headers_extra})
+        assert r.status_code == 200, r.text
+        if r.headers["content-type"].startswith("text/event-stream"):
+            data = [line[6:] for line in r.text.splitlines() if line.startswith("data: ")]
+            return json.loads(data[-1])["result"]
+        return r.json()["result"]
+
+    return client, call
+
+
+def test_header_gate_hides_and_refuses(monkeypatch):
+    from pandadoc_mcp import explicit
+    client, call = _rpc(monkeypatch, {})
+    with client:
+        listed = {t["name"] for t in call("tools/list")["tools"]}
+        assert not listed & set(_NAMES)
+        real = call("tools/call", {"name": "pandadoc_list_document_sections", "arguments": {"document_id": "d"}})
+        none = call("tools/call", {"name": "pandadoc_no_such_tool_xyz", "arguments": {}})
+        assert real["isError"] and none["isError"]
+        assert real["content"][0]["text"].replace("pandadoc_list_document_sections", "X") == none["content"][0]["text"].replace("pandadoc_no_such_tool_xyz", "X")
+    client, call = _rpc(monkeypatch, {explicit.HEADER: "1"})
+    with client:
+        tools = {t["name"]: t for t in call("tools/list")["tools"]}
+        assert set(_NAMES) <= set(tools)
+        assert all(tools[n]["_meta"]["requiresExplicitGrant"] is True for n in _NAMES)
+        assert "pandadoc_download_document_attachment" not in tools

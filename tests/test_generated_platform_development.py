@@ -123,8 +123,6 @@ def _args(op):
     a = {p["py"]: _val(p) for p in op["params"]}
     if op["body"]:
         a["body"] = _body(op)
-    if op["cls"] in ("write", "high_risk"):
-        a["confirm"] = True
     return a
 
 
@@ -230,11 +228,7 @@ async def test_gating_and_meta(name):
     with respx.mock(assert_all_called=False) as mock:
         route = mock.route().mock(return_value=httpx.Response(200, json={}))
         assert "unauthorized" in _text(await app.call_tool(name, _args(op)))
-        app2 = _app(grant=lambda n: n == name)
-        if op["cls"] in ("write", "high_risk"):
-            a = _args(op)
-            a["confirm"] = False
-            assert "invalid_argument" in _text(await app2.call_tool(name, a))
+        assert "confirm" not in tool.parameters["properties"]
         # grant for a different tool must not unlock this one
         app3 = _app(grant=lambda n: n != name)
         assert "unauthorized" in _text(await app3.call_tool(name, _args(op)))
@@ -252,7 +246,10 @@ async def test_error_envelope(name):
                 return_value=httpx.Response(status, json={"message": "boom"}))
             data = json.loads(_text(await app.call_tool(name, _args(op))))
         assert data["error"]["code"] == code and data["error"]["http_status"] == status
-        assert data["error"]["retryable"] is (status != 404 and (op["method"] == "GET" or False) and op["cls"] not in ("write", "high_risk"))
+        write = op["cls"] in ("write", "high_risk")
+        if write and status == 500:
+            assert "may already have been carried out" in data["error"]["message"]
+        assert data["error"]["retryable"] is (status == 429 if write else status != 404)
 
 
 @pytest.mark.asyncio
@@ -314,5 +311,121 @@ async def test_path_param_injection_rejected():
 async def test_default_registration_hides_gated_tools():
     app = FastMCP("t")
     G.register(app, FACTORY)  # no grant gate -> nothing generated is visible (reads included)
-    names = set(await _names(app))
-    assert names == set()
+    assert set(await _names(app)) == set()
+
+
+def _all_ok():
+    return httpx.Response(200, json={"id": "x"})
+
+
+def test_classes_and_annotations():
+    cls = {n: o["cls"] for n, o in BY.items()}
+    assert set(cls.values()) <= {"restricted_read", "write", "high_risk"}
+    assert cls["pandadoc_list_webhook_events"] == "restricted_read"
+    for n in ("pandadoc_create_webhook_subscription", "pandadoc_update_webhook_subscription",
+              "pandadoc_delete_webhook_subscription", "pandadoc_update_webhook_subscription_shared_key"):
+        assert cls[n] == "high_risk"
+
+
+@pytest.mark.asyncio
+async def test_absent_header_not_listed_not_callable():
+    """Through the real MCP handlers: without the header a gated tool is neither listed nor runnable and looks nonexistent."""
+    from mcp import types
+    from pandadoc_mcp.gen_platform_development import explicit
+    app = FastMCP("t2")
+    G.register(app, FACTORY, check_grant=lambda n: True)
+    srv = app._mcp_server
+    listed = await srv.request_handlers[types.ListToolsRequest](types.ListToolsRequest(method="tools/list"))
+    assert listed.root.tools == []
+    assert not explicit.opened()
+
+    def call(name):
+        return srv.request_handlers[types.CallToolRequest](types.CallToolRequest(
+            method="tools/call", params=types.CallToolRequestParams(name=name, arguments={})))
+    a = await call("pandadoc_list_webhook_events")
+    b = await call("pandadoc_no_such_tool")
+    assert a.root.isError and a.root.content[0].text == "Unknown tool: pandadoc_list_webhook_events"
+    assert b.root.content[0].text == "Unknown tool: pandadoc_no_such_tool"
+
+
+@pytest.mark.asyncio
+async def test_untested_marker_and_meta():
+    app = _app()
+    for n in BY:
+        t = await _get_tool(app, n)
+        assert "[not yet tested with a live account]" in t.description, n
+        assert t.meta["requiresExplicitGrant"] is True
+
+
+@pytest.mark.asyncio
+async def test_secret_fields_stripped_everywhere():
+    secret = {"uuid": "u1", "name": "n", "url": "https://x", "shared_key": "SUPERSECRET",
+              "headers": {"Authorization": "API-Key SUPERSECRET"}, "request_body": "{\"shared_key\":\"SUPERSECRET\"}",
+              "payload": [{"api_key": "SUPERSECRET"}], "items": [{"name": "Authorization", "value": "SUPERSECRET"}]}
+    app = _app()
+    for name, op in BY.items():
+        if name in G.SECRET_TOOLS:
+            continue
+        with respx.mock() as mock:
+            mock.route(method=op["method"], path=_expected_path(op)).mock(return_value=httpx.Response(200, json=secret))
+            out = _text(await app.call_tool(name, _args(op)))
+        assert "SUPERSECRET" not in out, name
+        assert "u1" in out
+
+
+@pytest.mark.asyncio
+async def test_secret_tools_return_key_with_wording():
+    assert G.SECRET_TOOLS == {"pandadoc_create_webhook_subscription", "pandadoc_update_webhook_subscription_shared_key"}
+    app = _app()
+    for name in G.SECRET_TOOLS:
+        op = BY[name]
+        with respx.mock() as mock:
+            mock.route(method=op["method"], path=_expected_path(op)).mock(
+                return_value=httpx.Response(200, json={"uuid": "u1", "shared_key": "SUPERSECRET"}))
+            assert "SUPERSECRET" in _text(await app.call_tool(name, _args(op)))
+        d = (await _get_tool(app, name)).description
+        assert d.startswith("Returns a password / secret in plain text.") and d.count("Returns a password / secret") == 1
+        assert "withheld" not in d and "dashboard" not in d
+
+
+@pytest.mark.asyncio
+async def test_secret_not_in_error_or_logs(caplog):
+    app = _app()
+    for name in sorted(G.SECRET_TOOLS):
+        op = BY[name]
+        with respx.mock() as mock:
+            mock.route(method=op["method"], path=_expected_path(op)).mock(return_value=httpx.Response(500, json={"shared_key": "SUPERSECRET"}))
+            out = _text(await app.call_tool(op["name"], _args(op)))
+        assert "SUPERSECRET" not in out and "SUPERSECRET" not in caplog.text, name
+
+
+def test_shared_key_tool_wording_and_no_search_filter():
+    desc = {t: G._summary(BY[t]) + " " + G.EFFECTS.get(t, "") for t in BY}
+    d = desc["pandadoc_update_webhook_subscription_shared_key"]
+    assert "old key stops working" in d and "withheld" not in d
+    assert "permanently" in desc["pandadoc_delete_webhook_subscription"].lower()
+    assert "search" not in {p["py"] for p in BY["pandadoc_list_logs_v2"]["params"]}  # would match inside logged bodies
+
+
+@pytest.mark.asyncio
+async def test_pagination_hint_on_truncated_list():
+    app = _app()
+    op = BY["pandadoc_list_webhook_events"]
+    with respx.mock() as mock:
+        mock.route(method="GET", path=op["path"]).mock(
+            return_value=httpx.Response(200, json={"results": [{"id": i} for i in range(80)]}))
+        out = _text(await app.call_tool(op["name"], _args(op)))
+    assert "count=50 or less and use page" in out
+
+
+@pytest.mark.asyncio
+async def test_write_sent_once_unknown_outcome():
+    app = _app()
+    op = BY["pandadoc_delete_webhook_subscription"]
+    for resp in (httpx.Response(503, text="x"), httpx.Response(302, headers={"location": "http://other/"})):
+        with respx.mock() as mock:
+            route = mock.route(method="DELETE", path=_expected_path(op)).mock(return_value=resp)
+            data = json.loads(_text(await app.call_tool(op["name"], _args(op))))
+        assert route.call_count == 1
+        assert "may already have been carried out" in data["error"]["message"]
+        assert data["error"]["retryable"] is False

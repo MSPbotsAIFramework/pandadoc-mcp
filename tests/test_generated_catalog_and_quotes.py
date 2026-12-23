@@ -123,8 +123,6 @@ def _args(op):
     a = {p["py"]: _val(p) for p in op["params"]}
     if op["body"]:
         a["body"] = _body(op)
-    if op["cls"] in ("write", "high_risk"):
-        a["confirm"] = True
     return a
 
 
@@ -230,11 +228,6 @@ async def test_gating_and_meta(name):
     with respx.mock(assert_all_called=False) as mock:
         route = mock.route().mock(return_value=httpx.Response(200, json={}))
         assert "unauthorized" in _text(await app.call_tool(name, _args(op)))
-        app2 = _app(grant=lambda n: n == name)
-        if op["cls"] in ("write", "high_risk"):
-            a = _args(op)
-            a["confirm"] = False
-            assert "invalid_argument" in _text(await app2.call_tool(name, a))
         # grant for a different tool must not unlock this one
         app3 = _app(grant=lambda n: n != name)
         assert "unauthorized" in _text(await app3.call_tool(name, _args(op)))
@@ -252,7 +245,8 @@ async def test_error_envelope(name):
                 return_value=httpx.Response(status, json={"message": "boom"}))
             data = json.loads(_text(await app.call_tool(name, _args(op))))
         assert data["error"]["code"] == code and data["error"]["http_status"] == status
-        assert data["error"]["retryable"] is (status != 404 and (op["method"] == "GET" or False) and op["cls"] not in ("write", "high_risk"))
+        write = op["cls"] in ("write", "high_risk")
+        assert data["error"]["retryable"] is (status == 429 if write else status != 404)
 
 
 @pytest.mark.asyncio
@@ -316,3 +310,84 @@ async def test_default_registration_hides_gated_tools():
     G.register(app, FACTORY)  # no grant gate -> nothing generated is visible (reads included)
     names = set(await _names(app))
     assert names == set()
+
+
+def test_classes_and_no_secret_tools():
+    cls = {n: o["cls"] for n, o in BY.items()}
+    assert cls["pandadoc_search_catalog_items"] == "read" and cls["pandadoc_get_catalog_item"] == "read"
+    assert cls["pandadoc_create_catalog_item"] == cls["pandadoc_update_quote"] == cls["pandadoc_batch_update_quotes"] == "write"
+    assert cls["pandadoc_delete_catalog_item"] == "high_risk"
+    assert not G.NEVER_SERVED and not G.EXCLUDED  # nothing here returns a secret or is left out
+    for o in OPS:
+        assert not any("confirm" == p["py"] for p in o["params"])
+
+
+@pytest.mark.asyncio
+async def test_descriptions_and_annotations():
+    app = _app()
+    for name in BY:
+        t = await _get_tool(app, name)
+        assert "[not yet tested with a live account]" in t.description, name
+        assert "confirm" not in t.parameters.get("properties", {}), name
+    d = await _get_tool(app, "pandadoc_delete_catalog_item")
+    assert "permanent" in d.description and _ann_get(d, "destructiveHint") is True
+    assert _ann_get(await _get_tool(app, "pandadoc_create_catalog_item"), "destructiveHint") is False
+    assert _ann_get(await _get_tool(app, "pandadoc_update_quote"), "destructiveHint") is True
+
+
+def test_pagination_hint_uses_page_and_per_page():
+    items = {"results": [{"id": i} for i in range(200)]}
+    out = G.render(items, frozenset({"page", "per_page", "query"}))
+    assert "per_page=50" in out and "page" in out
+
+
+def test_grant_header_gates_over_http(monkeypatch):
+    """No header: not listed, and calling it gives the same error as a tool that does not exist."""
+    from starlette.testclient import TestClient
+    from pandadoc_mcp import explicit
+    from pandadoc_mcp.server import build_app
+
+    sent = []
+
+    async def send(client, request, **kw):
+        sent.append(request)
+        return httpx.Response(200, json={"id": "x"}, request=request)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+
+    def rpc(c, method, params, headers):
+        r = c.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+                   headers={"Accept": "application/json, text/event-stream", "X-PandaDoc-Api-Key": "k", **headers})
+        assert r.status_code == 200, r.text
+        if r.headers["content-type"].startswith("text/event-stream"):
+            return json.loads([x[6:] for x in r.text.splitlines() if x.startswith("data: ")][-1])["result"]
+        return r.json()["result"]
+
+    names = set(BY)
+    with TestClient(build_app(Settings(), check_grant=explicit.opened)) as c:
+        closed = {t["name"] for t in rpc(c, "tools/list", {}, {})["tools"]}
+        opened = {t["name"]: t for t in rpc(c, "tools/list", {}, {explicit.HEADER: "1"})["tools"]}
+        assert not names & closed and names <= set(opened)
+        assert all(opened[n]["_meta"]["requiresExplicitGrant"] is True for n in names)
+        args = {"name": "pandadoc_delete_catalog_item", "arguments": {"item_uuid": "u1"}}
+        hidden = rpc(c, "tools/call", args, {})
+        ghost = rpc(c, "tools/call", {**args, "name": "pandadoc_no_such_tool"}, {})
+        assert hidden["isError"] and hidden["content"][0]["text"].replace(args["name"], "X") == ghost["content"][0]["text"].replace("pandadoc_no_such_tool", "X")
+        assert not sent
+        rpc(c, "tools/call", args, {explicit.HEADER: "1"})
+        assert [r.method for r in sent] == ["DELETE"]
+
+
+@pytest.mark.asyncio
+async def test_write_outcome_wording():
+    op = BY["pandadoc_delete_catalog_item"]
+    app = _app()
+    with respx.mock() as mock:
+        route = mock.route(method="DELETE", path=_expected_path(op)).mock(return_value=httpx.Response(502, text="bad gateway"))
+        data = json.loads(_text(await app.call_tool(op["name"], _args(op))))
+        assert route.call_count == 1  # sent once
+    assert "may already have been carried out" in data["error"]["message"] and data["error"]["retryable"] is False
+    with respx.mock() as mock:
+        mock.route(method="DELETE", path=_expected_path(op)).mock(return_value=httpx.Response(429, json={}))
+        data = json.loads(_text(await app.call_tool(op["name"], _args(op))))
+    assert data["error"]["retryable"] is True and "Nothing was changed" in data["error"]["message"]

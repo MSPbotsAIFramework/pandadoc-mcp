@@ -36,8 +36,7 @@ def _patch(monkeypatch, handler):
 
 
 def _all_classes(check_grant):
-    """A server with every generated class registered: only plain reads are served in production (SERVED),
-    the write / high_risk / restricted_read code stays covered here."""
+    """A server with every generated class registered."""
     from mcp.server.fastmcp import FastMCP
 
     from pandadoc_mcp.client import GeneratedClient
@@ -62,12 +61,15 @@ async def test_default_registers_no_generated_tool_and_grant_registers_all():
     base = {t.name for t in await create_mcp_server(Settings()).list_tools()}
     granted = await create_mcp_server(Settings(), check_grant=lambda n: True).list_tools()
     gen = [t for t in granted if t.name not in base]
-    # only plain reads are registered (generated.SERVED); writes, high-risk and restricted reads stay out
-    expected = sum(
-        1 for m in _GENERATED_MODULES for op in importlib.import_module(f"pandadoc_mcp.{m}.generated_ops").OPS if op["cls"] == "read"
-    )
-    assert len(gen) == expected and expected > 0
+    gens = [importlib.import_module(f"pandadoc_mcp.{m}.generated") for m in _GENERATED_MODULES]
+    expected = {
+        op["name"] for g in gens for op in g.OPS
+        if op["cls"] in g.SERVED and op["name"] not in g.EXCLUDED and op["name"] not in g.NEVER_SERVED
+    }
+    assert {t.name for t in gen} == expected and len(expected) > 0
+    assert {op["cls"] for g in gens for op in g.OPS if op["name"] in expected} == {"read", "restricted_read", "write", "high_risk"}
     assert all(t.meta["requiresExplicitGrant"] is True for t in gen)
+    assert not any("confirm" in t.inputSchema.get("properties", {}) for t in gen)
 
 
 @pytest.mark.asyncio
@@ -95,7 +97,7 @@ async def test_read_uses_origin_path_and_api_key_header(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_write_needs_confirm_and_is_not_replayed_after_5xx(monkeypatch):
+async def test_write_is_sent_once_without_confirm_and_not_replayed_after_5xx(monkeypatch):
     calls = []
 
     def handler(request):
@@ -104,17 +106,15 @@ async def test_write_needs_confirm_and_is_not_replayed_after_5xx(monkeypatch):
 
     _patch(monkeypatch, handler)
     mcp = _all_classes(lambda n: True)
-    args = {"document_id": "d1", "body": {"silent": True}}
-    assert (await _call(mcp, "pandadoc_send_document_full", args))["error"]["code"] == "invalid_argument"
-    assert calls == []
-    out = await _call(mcp, "pandadoc_send_document_full", {**args, "confirm": True})
+    out = await _call(mcp, "pandadoc_send_document_full", {"document_id": "d1", "body": {"silent": True}})
     assert len(calls) == 1 and out["error"]["code"] == "upstream_error" and out["error"]["retryable"] is False
+    assert "may already have been carried out" in out["error"]["message"]
     assert json.loads(calls[0].content) == {"silent": True}
     assert calls[0].url.path == "/public/v1/documents/d1/send" and calls[0].method == "POST"
 
 
 @pytest.mark.asyncio
-async def test_write_retried_on_429_and_read_retried_on_5xx(monkeypatch):
+async def test_write_429_is_not_retried_and_read_is_retried_on_5xx(monkeypatch):
     seq = {"POST": [429, 200], "GET": [502, 200]}
 
     def handler(request):
@@ -123,6 +123,8 @@ async def test_write_retried_on_429_and_read_retried_on_5xx(monkeypatch):
 
     _patch(monkeypatch, handler)
     mcp = _all_classes(lambda n: True)
-    await _call(mcp, "pandadoc_create_contact", {"body": {"email": "a@b.c"}, "confirm": True})
-    await _call(mcp, "pandadoc_list_notaries", {})
-    assert seq == {"POST": [], "GET": []}
+    out = await _call(mcp, "pandadoc_create_contact", {"body": {"email": "a@b.c"}})
+    assert out["error"]["retryable"] is True and "Not carried out" in out["error"]["message"]
+    assert seq["POST"] == [200]  # sent once
+    assert "error" not in await _call(mcp, "pandadoc_list_notaries", {})
+    assert seq["GET"] == []

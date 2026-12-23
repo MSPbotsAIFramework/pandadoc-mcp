@@ -123,8 +123,6 @@ def _args(op):
     a = {p["py"]: _val(p) for p in op["params"]}
     if op["body"]:
         a["body"] = _body(op)
-    if op["cls"] in ("write", "high_risk"):
-        a["confirm"] = True
     return a
 
 
@@ -223,6 +221,8 @@ async def test_gating_and_meta(name):
     gated = True
     assert tool.meta["requiresExplicitGrant"] is gated
     assert _ann_get(tool, "readOnlyHint") is (op["cls"] in ("read", "restricted_read"))
+    assert "confirm" not in tool.parameters.get("properties", {})
+    assert "[not yet tested with a live account]" in tool.description
     if op["method"] == "DELETE":
         assert _ann_get(tool, "destructiveHint") is True
     if not gated:
@@ -230,11 +230,6 @@ async def test_gating_and_meta(name):
     with respx.mock(assert_all_called=False) as mock:
         route = mock.route().mock(return_value=httpx.Response(200, json={}))
         assert "unauthorized" in _text(await app.call_tool(name, _args(op)))
-        app2 = _app(grant=lambda n: n == name)
-        if op["cls"] in ("write", "high_risk"):
-            a = _args(op)
-            a["confirm"] = False
-            assert "invalid_argument" in _text(await app2.call_tool(name, a))
         # grant for a different tool must not unlock this one
         app3 = _app(grant=lambda n: n != name)
         assert "unauthorized" in _text(await app3.call_tool(name, _args(op)))
@@ -252,7 +247,10 @@ async def test_error_envelope(name):
                 return_value=httpx.Response(status, json={"message": "boom"}))
             data = json.loads(_text(await app.call_tool(name, _args(op))))
         assert data["error"]["code"] == code and data["error"]["http_status"] == status
-        assert data["error"]["retryable"] is (status != 404 and (op["method"] == "GET" or False) and op["cls"] not in ("write", "high_risk"))
+        if op["cls"] in ("write", "high_risk"):
+            assert data["error"]["retryable"] is (status == 429)
+        else:
+            assert data["error"]["retryable"] is (status != 404 and op["method"] == "GET")
 
 
 @pytest.mark.asyncio
@@ -316,3 +314,131 @@ async def test_default_registration_hides_gated_tools():
     G.register(app, FACTORY)  # no grant gate -> nothing generated is visible (reads included)
     names = set(await _names(app))
     assert names == set()
+
+
+# ---- review: classes, secrets, paging, write-once, header gate ----
+from mcp.server.lowlevel.server import request_ctx  # noqa: E402
+from pandadoc_mcp.gen_templates_and_content import explicit  # noqa: E402
+
+SECRET = "pandadoc_create_template_editing_session"
+COUNTS = {"read": 7, "restricted_read": 4, "write": 7, "high_risk": 4}
+
+
+def test_class_counts_and_all_served():
+    got = {}
+    for o in OPS:
+        got[o["cls"]] = got.get(o["cls"], 0) + 1
+    assert got == COUNTS and len(OPS) == 22 and not G.EXCLUDED and not G.NEVER_SERVED
+
+
+@pytest.mark.asyncio
+async def test_classes_and_annotations():
+    app = _app()
+    for o in OPS:
+        t = await _get_tool(app, o["name"])
+        ro = o["cls"] in ("read", "restricted_read")
+        assert _ann_get(t, "readOnlyHint") is ro
+        if o["method"] == "DELETE" or o["cls"] == "high_risk" or o["method"] in ("PUT", "PATCH"):
+            assert _ann_get(t, "destructiveHint") is True
+        if ro:
+            assert _ann_get(t, "destructiveHint") is False
+        assert t.meta["requiresExplicitGrant"] is True
+    assert BY["pandadoc_delete_template"]["cls"] == "high_risk"
+    assert "permanent" in (await _get_tool(app, "pandadoc_delete_template")).description
+    assert "replaces" in (await _get_tool(app, "pandadoc_update_template_sharing_settings")).description.lower()
+
+
+@pytest.mark.asyncio
+async def test_secret_tool_wording_and_class():
+    app = _app()
+    t = await _get_tool(app, SECRET)
+    assert t.description.startswith("Returns a password / secret in plain text.")
+    assert t.description.count("Returns a password / secret in plain text.") == 1
+    assert G.SECRET_TOOLS == {SECRET} and "e_token" in G.DROP_FIELDS
+    assert BY[SECRET]["cls"] in ("restricted_read", "high_risk")
+    others = [x for x in await _names(app) if x != SECRET]
+    for n in others:
+        assert not (await _get_tool(app, n)).description.startswith("Returns a password")
+
+
+def test_secret_fields_stripped_from_ordinary_tools():
+    out = G.render({"name": "t", "e_token": "SEKRET", "nested": [{"E-Token": "SEKRET", "id": "1"}]})
+    assert "SEKRET" not in out and '"id":"1"' in out
+
+
+@pytest.mark.asyncio
+async def test_secret_tool_returns_plaintext_once_and_error_does_not_leak():
+    app = _app()
+    op = BY[SECRET]
+    with respx.mock() as mock:
+        mock.route(method="POST", path=_expected_path(op)).mock(
+            return_value=httpx.Response(200, json={"key": "TOKEN-123", "expires_at": "x"}))
+        assert "TOKEN-123" in _text(await app.call_tool(SECRET, _args(op)))
+    with respx.mock() as mock:
+        mock.route(method="POST", path=_expected_path(op)).mock(
+            return_value=httpx.Response(500, json={"key": "TOKEN-123"}))
+        assert "TOKEN-123" not in _text(await app.call_tool(SECRET, _args(op)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["pandadoc_search_templates", "pandadoc_list_forms", "pandadoc_list_template_folders",
+                                  "pandadoc_list_content_library_items"])
+async def test_truncated_list_tells_how_to_get_next_page(name):
+    op = BY[name]
+    app = _app()
+    with respx.mock() as mock:
+        mock.route(method="GET", path=_expected_path(op)).mock(
+            return_value=httpx.Response(200, json={"results": [{"id": str(i)} for i in range(120)]}))
+        text = _text(await app.call_tool(name, {}))
+    assert "count=50 or less and use page" in text
+
+
+@pytest.mark.asyncio
+async def test_write_unknown_outcome_wording_and_not_retryable():
+    op = BY["pandadoc_create_template_folder"]
+    app = _app()
+    for status in (500, 302):
+        with respx.mock() as mock:
+            route = mock.route(method="POST", path=op["path"]).mock(
+                return_value=httpx.Response(status, json={}, headers={"location": "http://x/y"} if status == 302 else {}))
+            data = json.loads(_text(await app.call_tool(op["name"], _args(op))))
+        assert route.call_count == 1
+        assert "may already have been carried out" in data["error"]["message"] and data["error"]["retryable"] is False
+    with respx.mock() as mock:
+        mock.route(method="POST", path=op["path"]).mock(return_value=httpx.Response(429, json={}))
+        data = json.loads(_text(await app.call_tool(op["name"], _args(op))))
+    assert data["error"]["retryable"] is True and "Nothing was changed" in data["error"]["message"]
+
+
+class _Req:
+    def __init__(self, headers):
+        self.headers = headers
+
+
+class _Ctx:
+    def __init__(self, headers):
+        self.request = _Req(headers)
+
+
+async def _rpc(app, method, headers):
+    from mcp import types
+    tok = request_ctx.set(_Ctx(headers))
+    try:
+        h = app._mcp_server.request_handlers
+        if method == "list":
+            return [t.name for t in (await h[types.ListToolsRequest](types.ListToolsRequest(method="tools/list"))).root.tools]
+        req = types.CallToolRequest(method="tools/call", params=types.CallToolRequestParams(name=method, arguments={}))
+        return (await h[types.CallToolRequest](req)).root.content[0].text
+    finally:
+        request_ctx.reset(tok)
+
+
+@pytest.mark.asyncio
+async def test_header_gate_hides_and_refuses_like_unknown_tool():
+    app = FastMCP("t")
+    G.register(app, FACTORY, check_grant=explicit.opened)
+    assert await _rpc(app, "list", {}) == []
+    assert len(await _rpc(app, "list", {explicit.HEADER: "1"})) == len(OPS)
+    closed = await _rpc(app, "pandadoc_delete_template", {})
+    ghost = await _rpc(app, "pandadoc_nonexistent_tool", {})
+    assert closed.replace("pandadoc_delete_template", "X") == ghost.replace("pandadoc_nonexistent_tool", "X")

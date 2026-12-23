@@ -101,6 +101,7 @@ FACTORY = (lambda: GeneratedClient(Settings()))
 EXTRA = []  # auth/token calls a vendor client makes before each request
 EXPECT = (lambda p: p)
 BY = {o["name"]: o for o in OPS}
+SERVED_NAMES = [n for n in BY if n not in G.EXCLUDED]
 
 
 def _val(p):
@@ -123,8 +124,6 @@ def _args(op):
     a = {p["py"]: _val(p) for p in op["params"]}
     if op["body"]:
         a["body"] = _body(op)
-    if op["cls"] in ("write", "high_risk"):
-        a["confirm"] = True
     return a
 
 
@@ -167,13 +166,13 @@ def _expected_path(op):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", sorted(BY))
+@pytest.mark.parametrize("name", sorted(SERVED_NAMES))
 async def test_tool(name):
     op = BY[name]
     app = _app()
     with respx.mock(assert_all_called=True) as mock:
         route = mock.route(method=op["method"], path=_expected_path(op)).mock(
-            return_value=httpx.Response(200, json={"a": [1], "b": None, "c": "", "d": {}}))
+            return_value=httpx.Response(200, json={"a": [1], "b": None, "c": "", "d": {}, **({"id": "i1"} if name in G.ACK_ID else {})}))
         out = _text(await app.call_tool(name, _args(op)))
         req = route.calls.last.request
     assert req.method == op["method"]
@@ -211,11 +210,11 @@ async def test_tool(name):
             assert req.content == b.encode()
     else:
         assert not req.content
-    assert json.loads(out) == {"a": [1]}  # nulls / empty values trimmed
+    assert json.loads(out) == {"a": [1], **({"id": "i1"} if name in G.ACK_ID else {})}  # nulls / empty values trimmed
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", sorted(BY))
+@pytest.mark.parametrize("name", sorted(SERVED_NAMES))
 async def test_gating_and_meta(name):
     op = BY[name]
     app = _app(grant=None)
@@ -231,10 +230,6 @@ async def test_gating_and_meta(name):
         route = mock.route().mock(return_value=httpx.Response(200, json={}))
         assert "unauthorized" in _text(await app.call_tool(name, _args(op)))
         app2 = _app(grant=lambda n: n == name)
-        if op["cls"] in ("write", "high_risk"):
-            a = _args(op)
-            a["confirm"] = False
-            assert "invalid_argument" in _text(await app2.call_tool(name, a))
         # grant for a different tool must not unlock this one
         app3 = _app(grant=lambda n: n != name)
         assert "unauthorized" in _text(await app3.call_tool(name, _args(op)))
@@ -242,7 +237,7 @@ async def test_gating_and_meta(name):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", sorted(BY))
+@pytest.mark.parametrize("name", sorted(SERVED_NAMES))
 async def test_error_envelope(name):
     op = BY[name]
     app = _app()
@@ -252,7 +247,10 @@ async def test_error_envelope(name):
                 return_value=httpx.Response(status, json={"message": "boom"}))
             data = json.loads(_text(await app.call_tool(name, _args(op))))
         assert data["error"]["code"] == code and data["error"]["http_status"] == status
-        assert data["error"]["retryable"] is (status != 404 and (op["method"] == "GET" or False) and op["cls"] not in ("write", "high_risk"))
+        if op["cls"] in ("write", "high_risk"):
+            assert data["error"]["retryable"] is (status == 429)
+        else:
+            assert data["error"]["retryable"] is (status != 404)
 
 
 @pytest.mark.asyncio
@@ -267,6 +265,8 @@ async def test_network_error_returns_envelope(monkeypatch, exc_cls):
     monkeypatch.setattr(httpx.AsyncClient, "send", boom)
     seen = set()
     for op in OPS:
+        if op["name"] in G.EXCLUDED:
+            continue
         write = op["cls"] in ("write", "high_risk")
         if write in seen or (write is False and op["method"] != "GET" and not False):
             continue
@@ -282,7 +282,7 @@ async def test_registry_complete_and_unique():
     app = _app()
     names = await _names(app)
     assert len(OPS) == len(BY)
-    assert set(BY) <= set(names)
+    assert set(SERVED_NAMES) == set(names)
 
 
 def test_slim_caps():
@@ -316,3 +316,153 @@ async def test_default_registration_hides_gated_tools():
     G.register(app, FACTORY)  # no grant gate -> nothing generated is visible (reads included)
     names = set(await _names(app))
     assert names == set()
+
+
+# ---- review checks ----
+SECRET = {"pandadoc_create_document_signing_session", "pandadoc_create_document_editing_session", "pandadoc_details_docx_export_task"}
+EXPECTED_CLASS = {"read": 3, "restricted_read": 5, "write": 13, "high_risk": 8}
+
+
+async def _listed(app):
+    return {t.name: t for t in (app._tool_manager.list_tools() if _V1 else await app.list_tools())}
+
+
+def test_class_counts_and_exclusions():
+    counts = {}
+    for o in OPS:
+        counts[o["cls"]] = counts.get(o["cls"], 0) + 1
+    assert counts == EXPECTED_CLASS
+    assert set(G.EXCLUDED) == {"pandadoc_download_document", "pandadoc_download_protected_document"}
+    assert all(G.EXCLUDED.values())
+
+
+@pytest.mark.asyncio
+async def test_every_description_has_untested_marker_and_classes():
+    tools = await _listed(_app())
+    assert set(tools) == set(SERVED_NAMES)
+    for name, t in tools.items():
+        op = BY[name]
+        assert "[not yet tested with a live account]" in t.description, name
+        assert t.meta["requiresExplicitGrant"] is True
+        if op["cls"] in ("write", "high_risk"):
+            assert _ann_get(t, "readOnlyHint") is False
+            assert "confirm" not in t.parameters["properties"] if hasattr(t, "parameters") else True
+            assert any(w in t.description for w in ("Undo", "undo", "permanent", "restored", "Not undoable", "Cannot", "cannot", "Can be sent again")), name
+        else:
+            assert _ann_get(t, "readOnlyHint") is True and _ann_get(t, "destructiveHint") is False
+    assert _ann_get(tools["pandadoc_delete_document"], "destructiveHint") is True
+    assert _ann_get(tools["pandadoc_bulk_delete_documents"], "destructiveHint") is True
+    assert _ann_get(tools["pandadoc_create_document_full"], "destructiveHint") is False
+    assert "forever=false" in tools["pandadoc_delete_document"].description
+
+
+@pytest.mark.asyncio
+async def test_secret_tool_wording():
+    tools = await _listed(_app())
+    for name in SECRET:
+        assert tools[name].description.startswith("Returns a password / secret in plain text."), name
+        assert BY[name]["cls"] in ("restricted_read", "high_risk")
+    for name, t in tools.items():
+        if name not in SECRET:
+            assert "plain text" not in t.description, name
+
+
+@pytest.mark.asyncio
+async def test_grant_header_gating_same_error_as_unknown():
+    from mcp import types
+    from pandadoc_mcp.gen_documents import explicit
+    app = FastMCP("t")
+    G.register(app, FACTORY, check_grant=lambda n: True)
+    handler = app._mcp_server.request_handlers[types.CallToolRequest]
+    lister = app._mcp_server.request_handlers[types.ListToolsRequest]
+    listed = await lister(types.ListToolsRequest(method="tools/list"))
+    assert listed.root.tools == []  # no header: nothing listed
+
+    def call(n):
+        return handler(types.CallToolRequest(method="tools/call", params=types.CallToolRequestParams(name=n, arguments={})))
+    known = (await call("pandadoc_delete_document")).root
+    missing = (await call("no_such_tool_xyz")).root
+    assert known.isError and missing.isError
+    assert known.content[0].text.replace("pandadoc_delete_document", "X") == missing.content[0].text.replace("no_such_tool_xyz", "X")
+
+
+SECRETY = {"data": [{"id": "1", "name": "d", "shared_link": "https://app/s/zzz", "api_key": "K", "password": "P", "token": "TOK9", "download_url": "https://dl/zz9",
+                     "recipients": [{"email": "a@b.c", "shared_link": "https://app/s/yyy", "session_id": "S"}]}], "results": []}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["pandadoc_search_documents", "pandadoc_details_document", "pandadoc_status_document"])
+async def test_secret_fields_stripped_from_ordinary_tools(name):
+    op = BY[name]
+    with respx.mock(assert_all_called=True) as mock:
+        mock.route(method=op["method"], path=_expected_path(op)).mock(return_value=httpx.Response(200, json=SECRETY))
+        out = _text(await _app().call_tool(name, _args(op)))
+    for leak in ("zzz", "yyy", "TOK9", "zz9", '"K"', '"P"', "shared_link", "session_id"):
+        assert leak not in out
+    assert "a@b.c" in out
+
+
+@pytest.mark.asyncio
+async def test_secret_tool_returns_its_own_secret():
+    for name, body in (("pandadoc_create_document_signing_session", {"id": "SESS123", "expires_at": "x"}),
+                       ("pandadoc_create_document_editing_session", {"token": "ETOK", "expires_at": "x"}),
+                       ("pandadoc_details_docx_export_task", {"id": "t", "status": "done", "download_url": "https://dl/f.docx"})):
+        op = BY[name]
+        with respx.mock(assert_all_called=True) as mock:
+            mock.route(method=op["method"], path=_expected_path(op)).mock(return_value=httpx.Response(200, json=body))
+            out = _text(await _app().call_tool(name, _args(op)))
+        assert any(v in out for v in ("SESS123", "ETOK", "f.docx")), name
+
+
+@pytest.mark.asyncio
+async def test_pagination_hint():
+    op = BY["pandadoc_search_documents"]
+    rows = {"results": [{"id": str(i), "name": "d"} for i in range(80)]}
+    with respx.mock(assert_all_called=True) as mock:
+        mock.route(method="GET", path=op["path"]).mock(return_value=httpx.Response(200, json=rows))
+        out = _text(await _app().call_tool(op["name"], {}))
+    assert "count=50" in out and "page to read the next" in out
+    op = BY["pandadoc_get_document_ai_metadata"]
+    assert G._more_hint(frozenset(p["py"] for p in op["params"])) == "ask for limit=50 or less and use offset to read the next ones"
+
+
+@pytest.mark.asyncio
+async def test_write_once_outcome_wording():
+    op = BY["pandadoc_delete_document"]
+    app = _app()
+    for status in (500, 302):
+        with respx.mock(assert_all_called=True) as mock:
+            route = mock.route(method="DELETE", path=_expected_path(op)).mock(return_value=httpx.Response(status, headers={"location": "http://x/"}))
+            data = json.loads(_text(await app.call_tool(op["name"], _args(op))))
+        assert route.call_count == 1  # sent once
+        assert "may already have been carried out" in data["error"]["message"]
+        assert data["error"]["retryable"] is False
+    with respx.mock(assert_all_called=True) as mock:
+        mock.route(method="DELETE", path=_expected_path(op)).mock(return_value=httpx.Response(200, content=b"<html>"))
+        data = json.loads(_text(await app.call_tool(op["name"], _args(op))))
+    assert "may already have been carried out" in data["error"]["message"] and data["error"]["retryable"] is False
+    with respx.mock(assert_all_called=True) as mock:
+        mock.route(method="DELETE", path=_expected_path(op)).mock(return_value=httpx.Response(429))
+        data = json.loads(_text(await app.call_tool(op["name"], _args(op))))
+    assert "Not carried out" in data["error"]["message"] and data["error"]["retryable"] is True
+
+
+@pytest.mark.asyncio
+async def test_ai_gets_are_writes_and_sent_once():
+    tools = await _listed(_app())
+    for n in ("pandadoc_get_document_summary", "pandadoc_get_document_content", "pandadoc_get_document_ai_metadata",
+              "pandadoc_batch_get_document_ai_metadata", "pandadoc_search_documents_ai"):
+        assert BY[n]["cls"] == "write" and "202 means pending" in tools[n].description, n
+        assert _ann_get(tools[n], "readOnlyHint") is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", sorted(SECRET))
+async def test_secret_never_in_error_text(name):
+    op = BY[name]
+    with respx.mock(assert_all_called=True) as mock:
+        mock.route(method=op["method"], path=_expected_path(op)).mock(
+            return_value=httpx.Response(400, json={"detail": "bad", "id": "SESS123", "token": "ETOK", "download_url": "https://dl/f.docx"}))
+        out = _text(await _app().call_tool(name, _args(op)))
+    for leak in ("SESS123", "ETOK", "f.docx"):
+        assert leak not in out

@@ -100,7 +100,7 @@ def _no_sleep(monkeypatch):
 FACTORY = (lambda: GeneratedClient(Settings()))
 EXTRA = []  # auth/token calls a vendor client makes before each request
 EXPECT = (lambda p: p)
-BY = {o["name"]: o for o in OPS}
+BY = {o["name"]: o for o in OPS if o["name"] not in G.EXCLUDED}
 
 
 def _val(p):
@@ -123,8 +123,6 @@ def _args(op):
     a = {p["py"]: _val(p) for p in op["params"]}
     if op["body"]:
         a["body"] = _body(op)
-    if op["cls"] in ("write", "high_risk"):
-        a["confirm"] = True
     return a
 
 
@@ -231,10 +229,7 @@ async def test_gating_and_meta(name):
         route = mock.route().mock(return_value=httpx.Response(200, json={}))
         assert "unauthorized" in _text(await app.call_tool(name, _args(op)))
         app2 = _app(grant=lambda n: n == name)
-        if op["cls"] in ("write", "high_risk"):
-            a = _args(op)
-            a["confirm"] = False
-            assert "invalid_argument" in _text(await app2.call_tool(name, a))
+        assert "confirm" not in (await _get_tool(app2, name)).parameters["properties"]
         # grant for a different tool must not unlock this one
         app3 = _app(grant=lambda n: n != name)
         assert "unauthorized" in _text(await app3.call_tool(name, _args(op)))
@@ -252,7 +247,10 @@ async def test_error_envelope(name):
                 return_value=httpx.Response(status, json={"message": "boom"}))
             data = json.loads(_text(await app.call_tool(name, _args(op))))
         assert data["error"]["code"] == code and data["error"]["http_status"] == status
-        assert data["error"]["retryable"] is (status != 404 and (op["method"] == "GET" or False) and op["cls"] not in ("write", "high_risk"))
+        write = op["cls"] in ("write", "high_risk")
+        assert data["error"]["retryable"] is (status == 429 if write else status != 404)
+        if write and status == 500:
+            assert "may already have been carried out" in data["error"]["message"]
 
 
 @pytest.mark.asyncio
@@ -266,7 +264,7 @@ async def test_network_error_returns_envelope(monkeypatch, exc_cls):
 
     monkeypatch.setattr(httpx.AsyncClient, "send", boom)
     seen = set()
-    for op in OPS:
+    for op in BY.values():
         write = op["cls"] in ("write", "high_risk")
         if write in seen or (write is False and op["method"] != "GET" and not False):
             continue
@@ -274,6 +272,8 @@ async def test_network_error_returns_envelope(monkeypatch, exc_cls):
         data = json.loads(_text(await app.call_tool(op["name"], _args(op))))
         assert data["error"]["code"] == "upstream_error"
         assert data["error"]["retryable"] is (not write)
+        if write:
+            assert "may already have been carried out" in data["error"]["message"]
     assert seen == {True, False}
 
 
@@ -281,7 +281,7 @@ async def test_network_error_returns_envelope(monkeypatch, exc_cls):
 async def test_registry_complete_and_unique():
     app = _app()
     names = await _names(app)
-    assert len(OPS) == len(BY)
+    assert len(OPS) == len(BY) + len(G.EXCLUDED)
     assert set(BY) <= set(names)
 
 
@@ -316,3 +316,172 @@ async def test_default_registration_hides_gated_tools():
     G.register(app, FACTORY)  # no grant gate -> nothing generated is visible (reads included)
     names = set(await _names(app))
     assert names == set()
+
+
+# ---- review additions -------------------------------------------------------------------------------------------
+
+import importlib
+
+from starlette.testclient import TestClient
+
+from pandadoc_mcp import explicit
+from pandadoc_mcp.server import build_app
+
+SECRET_TOOLS = ["pandadoc_create_member_token", "pandadoc_create_api_key", "pandadoc_create_access_token"]
+
+
+def _rpc(monkeypatch, handler):
+    async def send(client, request, **kw):
+        return handler(request)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    client = TestClient(build_app(Settings(), check_grant=explicit.opened))
+
+    def call(method, params=None, headers=None):
+        r = client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}},
+                        headers={"Accept": "application/json, text/event-stream", "X-PandaDoc-Api-Key": "k", **(headers or {})})
+        assert r.status_code == 200, r.text
+        if r.headers["content-type"].startswith("text/event-stream"):
+            data = [ln[6:] for ln in r.text.splitlines() if ln.startswith("data: ")]
+            return json.loads(data[-1])["result"]
+        return r.json()["result"]
+
+    return client, call
+
+
+def test_grant_gating_over_http(monkeypatch):
+    sent = []
+
+    def handler(req):
+        sent.append(req)
+        return httpx.Response(200, json={"results": []}, request=req)
+
+    client, call = _rpc(monkeypatch, handler)
+    with client:
+        ours = set(BY)
+        shown = {t["name"] for t in call("tools/list")["tools"]}
+        assert not ours & shown
+        opened = {t["name"]: t for t in call("tools/list", headers={explicit.HEADER: "1"})["tools"]}
+        assert ours <= set(opened) and not set(G.EXCLUDED) & set(opened)
+        assert all(opened[n]["_meta"]["requiresExplicitGrant"] is True for n in ours)
+        gone = call("tools/call", {"name": "pandadoc_no_such_tool", "arguments": {}})
+        for name in ("pandadoc_list_workspaces", "pandadoc_delete_contact"):
+            args = {"contact_id": "c1"} if "contact" in name else {}
+            res = call("tools/call", {"name": name, "arguments": args})
+            assert res["isError"]
+            assert res["content"][0]["text"] == gone["content"][0]["text"].replace("pandadoc_no_such_tool", name)
+            assert not sent
+        ok = call("tools/call", {"name": "pandadoc_list_workspaces", "arguments": {}}, headers={explicit.HEADER: "1"})
+        assert not ok.get("isError") and sent
+
+
+def test_classes_and_annotations():
+    classes = {}
+    for op in BY.values():
+        classes.setdefault(op["cls"], []).append(op["name"])
+    assert set(classes) <= {"read", "restricted_read", "write", "high_risk"}
+    for name in ("pandadoc_list_contacts", "pandadoc_details_user", "pandadoc_list_recent_sms_opt_outs", "pandadoc_list_members"):
+        assert BY[name]["cls"] == "restricted_read"
+    assert BY["pandadoc_create_contact"]["cls"] == "write" and BY["pandadoc_update_contact"]["cls"] == "write"
+    for name in ("pandadoc_delete_contact", "pandadoc_deactivate_workspace", "pandadoc_create_user", *SECRET_TOOLS):
+        assert BY[name]["cls"] == "high_risk"
+    for name, op in BY.items():
+        a = G._ann(op)
+        assert a.readOnlyHint is (op["cls"] in ("read", "restricted_read"))
+        if op["method"] == "DELETE" or op["cls"] == "high_risk":
+            assert a.destructiveHint is True
+    assert G._ann(BY["pandadoc_create_contact"]).destructiveHint is False
+
+
+@pytest.mark.asyncio
+async def test_secret_tools_wording_and_untested_marker():
+    app = _app()
+    tools = {t.name: t for t in (app._tool_manager.list_tools() if _V1 else await app.list_tools())}
+    for name in SECRET_TOOLS:
+        assert tools[name].description.startswith("Returns a password / secret in plain text."), name
+        assert BY[name]["cls"] in ("restricted_read", "high_risk")
+    for name in BY:
+        assert "[not yet tested with a live account]" in tools[name].description, name
+        if name not in SECRET_TOOLS:
+            assert "plain text" not in tools[name].description.split(".")[0]
+
+
+def test_oauth_exchange_is_served_and_secret_tools_are_declared():
+    assert not G.EXCLUDED and "pandadoc_create_access_token" in BY
+    assert G.SECRET_TOOLS == set(SECRET_TOOLS)
+    assert BY["pandadoc_create_access_token"]["body"]["kind"] == "form"
+
+
+@pytest.mark.asyncio
+async def test_secret_tool_returns_its_answer_and_ordinary_tools_strip_secrets():
+    app = _app()
+    token = {"access_token": "AT-123", "expires_in": 3600}
+    with respx.mock() as mock:
+        mock.route(method="POST", path="/public/v1/members/m1/token").mock(return_value=httpx.Response(200, json=token))
+        out = json.loads(_text(await app.call_tool("pandadoc_create_member_token", {"member_id": "m1"})))
+    assert out["access_token"] == "AT-123"
+    with respx.mock() as mock:
+        r = mock.route(method="POST", path="/oauth2/access_token").mock(
+            return_value=httpx.Response(200, json={"access_token": "AT-9", "refresh_token": "RT-9"}))
+        out = json.loads(_text(await app.call_tool("pandadoc_create_access_token", {"body": {"grant_type": "authorization_code", "client_secret": "CS-1"}})))
+        req = r.calls.last.request
+    assert out["access_token"] == "AT-9" and out["refresh_token"] == "RT-9"
+    assert "api-key" not in {h.lower() for h in req.headers}
+    leaky = {"results": [{"id": "u1", "email": "a@b.c", "password": "PW", "client_secret": "CS", "shared_key": "SK",
+                          "signing_key": "SG", "access_token": "AT", "refresh_token": "RT", "api_key": "AK", "token": "TK", "key": "KY", "nested": {"webhook_key": "WK", "private_key": "PK"}}]}
+    with respx.mock() as mock:
+        mock.route(method="GET", path="/public/v1/users").mock(return_value=httpx.Response(200, json=leaky))
+        text = _text(await app.call_tool("pandadoc_list_users", {}))
+    assert "a@b.c" in text and not any(v in text for v in ("PW", "CS", "SK", "SG", "WK", "PK", "AT", "RT", "AK", "TK", "KY"))
+
+
+@pytest.mark.asyncio
+async def test_secret_does_not_reach_error_text():
+    app = _app()
+    with respx.mock() as mock:
+        mock.route(method="POST", path="/public/v1/workspaces/w1/api-keys").mock(
+            return_value=httpx.Response(400, json={"detail": "bad type", "api_key": "SHOULD-NOT-ECHO"}))
+        text = _text(await app.call_tool("pandadoc_create_api_key", {"workspace_id": "w1", "body": {"type": "x"}}))
+    assert "bad type" in text and "SHOULD-NOT-ECHO" not in text
+    with respx.mock() as mock:
+        mock.route(method="POST", path="/oauth2/access_token").mock(
+            return_value=httpx.Response(400, json={"error": "invalid_grant", "client_secret": "CS-LEAK", "access_token": "AT-LEAK"}))
+        text = _text(await app.call_tool("pandadoc_create_access_token", {"body": {"client_secret": "CS-LEAK"}}))
+    assert "CS-LEAK" not in text and "AT-LEAK" not in text
+
+
+@pytest.mark.asyncio
+async def test_truncated_list_says_how_to_get_the_next_page():
+    app = _app()
+    rows = {"results": [{"id": str(i), "name": f"w{i}"} for i in range(120)]}
+    with respx.mock() as mock:
+        mock.route(method="GET", path="/public/v1/workspaces").mock(return_value=httpx.Response(200, json=rows))
+        out = json.loads(_text(await app.call_tool("pandadoc_list_workspaces", {})))
+    note = out["results"][-1]["_truncated"]
+    assert "count=50" in note and "page" in note
+
+
+@pytest.mark.asyncio
+async def test_write_outcome_is_worded_and_sent_once():
+    app = _app()
+    with respx.mock() as mock:
+        route = mock.route(method="DELETE", path="/public/v1/contacts/c1").mock(return_value=httpx.Response(503, text="x"))
+        data = json.loads(_text(await app.call_tool("pandadoc_delete_contact", {"contact_id": "c1"})))
+        assert route.call_count == 1
+    assert data["error"]["retryable"] is False and "may already have been carried out" in data["error"]["message"]
+    with respx.mock() as mock:
+        route = mock.route(method="DELETE", path="/public/v1/contacts/c1").mock(
+            return_value=httpx.Response(302, headers={"location": "http://x/y"}))
+        data = json.loads(_text(await app.call_tool("pandadoc_delete_contact", {"contact_id": "c1"})))
+        assert route.call_count == 1
+    assert data["error"]["retryable"] is False and "may already have been carried out" in data["error"]["message"]
+
+
+@pytest.mark.asyncio
+async def test_write_descriptions_say_what_changes_and_recoverability():
+    app = _app()
+    tools = {t.name: t for t in (app._tool_manager.list_tools() if _V1 else await app.list_tools())}
+    assert "cannot be restored" in tools["pandadoc_delete_contact"].description
+    for name, op in BY.items():
+        if op["cls"] in ("write", "high_risk"):
+            assert name in G.EFFECTS, name

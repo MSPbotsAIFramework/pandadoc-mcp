@@ -16,7 +16,16 @@ from pandadoc_mcp.server import _GENERATED_MODULES, build_app
 
 OPEN = {explicit.HEADER: "1"}
 CREDS = {"X-PandaDoc-Api-Key": "k"}
-OPS = [op for m in _GENERATED_MODULES for op in importlib.import_module(f"pandadoc_mcp.{m}.generated_ops").OPS]
+GEN = [importlib.import_module(f"pandadoc_mcp.{m}.generated") for m in _GENERATED_MODULES]
+# registered tools: every class is served, minus what the vendor does not support
+OPS = [
+    op for g in GEN for op in g.OPS
+    if op["cls"] in g.SERVED and op["name"] not in g.EXCLUDED and op["name"] not in g.NEVER_SERVED and not op.get("g")
+]
+OLD_TOOLS = {
+    "pandadoc_list_templates", "pandadoc_create_document", "pandadoc_send_document", "pandadoc_list_documents",
+    "pandadoc_get_document_status", "pandadoc_get_document_details", "pandadoc_get_template_details",
+}
 
 
 def _result(response):
@@ -89,17 +98,42 @@ def test_listed_only_with_the_header(rpc, before):
     plain = tools(rpc("tools/list"))
     opened = tools(rpc("tools/list", headers=OPEN))
     assert plain == before  # without the header: exactly the tools there were before, listed identically
+    assert set(plain) == OLD_TOOLS
     new = set(opened) - set(plain)
-    assert new == set(_served("read")) and new
+    assert new == {op["name"] for op in OPS} and {op["cls"] for op in OPS} == {"read", "restricted_read", "write", "high_risk"}
     assert all(opened[n]["_meta"][explicit.MARK] is True for n in new)
     assert {n: opened[n] for n in plain} == plain
     assert set(tools(rpc("tools/list"))) == set(plain)
 
 
-def test_a_new_tool_is_refused_without_the_header(rpc):
-    op = next(o for o in OPS if o["cls"] == "read")
-    refused = rpc("tools/call", {"name": op["name"], "arguments": _args(op)})
-    assert refused["isError"] and "Unknown tool" in refused["content"][0]["text"]
+def test_old_tools_still_listed_without_the_header(rpc):
+    assert set(tools(rpc("tools/list"))) == OLD_TOOLS
+
+
+def test_excluded_tools_are_never_listed(rpc):
+    excluded = {n for g in GEN for n in g.EXCLUDED}
+    assert excluded
+    assert not excluded & set(tools(rpc("tools/list", headers=OPEN)))
+
+
+def test_secret_tools_are_listed_and_say_so(rpc):
+    opened = tools(rpc("tools/list", headers=OPEN))
+    secret = {n for g in GEN for n in g.SECRET_TOOLS}
+    assert secret and secret <= set(opened)
+    for n in secret:
+        assert "Returns a password / secret in plain text." in opened[n]["description"]
+
+
+@pytest.mark.parametrize("cls", ["read", "restricted_read", "write", "high_risk"])
+def test_a_new_tool_is_refused_without_the_header(rpc, cls):
+    names = _served(cls)
+    assert names
+    unknown = rpc("tools/call", {"name": "pandadoc_no_such_tool", "arguments": {}})
+    for name in names:
+        op = next(o for o in OPS if o["name"] == name)
+        refused = rpc("tools/call", {"name": name, "arguments": _args(op)})
+        assert refused["isError"] and "Unknown tool" in refused["content"][0]["text"]
+        assert refused["content"][0]["text"].replace(name, "X") == unknown["content"][0]["text"].replace("pandadoc_no_such_tool", "X")
     assert not rpc.sent  # nothing went to the vendor
 
 
@@ -111,14 +145,12 @@ def test_a_new_tool_runs_with_the_header(rpc):
 
 
 @pytest.mark.parametrize("cls", ["write", "high_risk", "restricted_read"])
-def test_the_header_does_not_open_writes_or_restricted_reads(rpc, cls):
-    names = _served(cls)
-    if not names:
-        pytest.skip(f"no {cls} operations in this vendor")
-    assert not set(names) & set(tools(rpc("tools/list", headers=OPEN)))
-    for name in names:
-        assert rpc("tools/call", {"name": name, "arguments": {"confirm": True}}, OPEN)["isError"]
-    assert not rpc.sent
+def test_the_header_opens_writes_and_restricted_reads(rpc, cls):
+    op = next(o for o in OPS if o["cls"] == cls and not o.get("g"))
+    assert "confirm" not in {p["py"] for p in op["params"]}
+    result = rpc("tools/call", {"name": op["name"], "arguments": _args(op)}, OPEN)
+    assert "Unknown tool" not in json.dumps(result)
+    assert len(rpc.sent) == 1
 
 
 def test_production_entry_passes_the_gate(monkeypatch):
