@@ -47,6 +47,9 @@ def _dump(payload: dict) -> str:
 def _error(exc: PandaDocError) -> str:
     code = _CODE_BY_STATUS.get(exc.status_code, "upstream_error")
     retryable = exc.status_code == 429 or exc.status_code == 0 or exc.status_code >= 500
+    if exc.unknown:
+        # A change that may have been applied: never retryable, check first.
+        code, retryable = "upstream_error", False
     return _dump({"error": {"code": code, "message": str(exc), "retryable": retryable}})
 
 
