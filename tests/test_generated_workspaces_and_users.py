@@ -485,3 +485,19 @@ async def test_write_descriptions_say_what_changes_and_recoverability():
     for name, op in BY.items():
         if op["cls"] in ("write", "high_risk"):
             assert name in G.EFFECTS, name
+
+
+@pytest.mark.asyncio
+async def test_secret_tool_string_not_cut_but_normal_tool_is():
+    app = _app()
+    tok = "T" * 2500  # fake data
+    with respx.mock(assert_all_called=True) as mock:
+        mock.route(method=BY["pandadoc_create_member_token"]["method"], path=_expected_path(BY["pandadoc_create_member_token"])).mock(
+            return_value=httpx.Response(200, json={"link": tok}))
+        out = json.loads(_text(await app.call_tool("pandadoc_create_member_token", _args(BY["pandadoc_create_member_token"]))))
+    assert out["link"] == tok
+    with respx.mock(assert_all_called=True) as mock:
+        mock.route(method=BY["pandadoc_list_members"]["method"], path=_expected_path(BY["pandadoc_list_members"])).mock(
+            return_value=httpx.Response(200, json={"note": tok}))
+        out = json.loads(_text(await app.call_tool("pandadoc_list_members", _args(BY["pandadoc_list_members"]))))
+    assert out["note"] == tok[:G.MAX_STR] + "…"
