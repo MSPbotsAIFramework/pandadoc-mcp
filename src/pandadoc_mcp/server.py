@@ -1,5 +1,7 @@
 """FastMCP app factory: stateless HTTP MCP endpoint + a local /health probe."""
 
+import importlib
+
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
@@ -8,9 +10,19 @@ from starlette.responses import JSONResponse
 from starlette.routing import Mount, Route
 
 from . import tools
-from .client import PandaDocClient
+from .client import GeneratedClient, PandaDocClient
 from .config import Settings, get_settings
 from .middleware import CredentialMiddleware
+
+_GENERATED_MODULES = (
+    "gen_catalog_and_quotes",
+    "gen_document_components",
+    "gen_documents",
+    "gen_platform_development",
+    "gen_signing_services",
+    "gen_templates_and_content",
+    "gen_workspaces_and_users",
+)
 
 INSTRUCTIONS = (
     "PandaDoc connector for creating, sending, and tracking proposals and contracts. "
@@ -23,7 +35,7 @@ INSTRUCTIONS = (
 )
 
 
-def create_mcp_server(settings: Settings) -> FastMCP:
+def create_mcp_server(settings: Settings, check_grant=None) -> FastMCP:
     mcp = FastMCP(
         name="pandadoc-mcp",
         instructions=INSTRUCTIONS,
@@ -35,12 +47,18 @@ def create_mcp_server(settings: Settings) -> FastMCP:
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
     )
     tools.register(mcp, lambda: PandaDocClient(settings))
+    # Spec-generated tools: every one needs an explicit grant (_meta.requiresExplicitGrant) and none is
+    # registered unless the platform supplies check_grant.
+    for mod in _GENERATED_MODULES:
+        importlib.import_module(f"{__package__}.{mod}.generated").register(
+            mcp, lambda: GeneratedClient(settings), check_grant=check_grant
+        )
     return mcp
 
 
-def build_app(settings: Settings | None = None) -> Starlette:
+def build_app(settings: Settings | None = None, check_grant=None) -> Starlette:
     settings = settings or get_settings()
-    mcp = create_mcp_server(settings)
+    mcp = create_mcp_server(settings, check_grant)
 
     async def health(_: Request) -> JSONResponse:
         # Pure local probe: never calls the PandaDoc API, so an outage there
